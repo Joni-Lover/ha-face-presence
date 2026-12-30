@@ -4,22 +4,33 @@ It is separate from the server because the camera libraries can crash or hang.
 """
 
 import json
+import logging
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+from objects import PERSON, HailoError, Objects
 from vision import Faces, flaw
 
+_LOGGER = logging.getLogger("face_presence.camera")
+
 FRAME = Path("/tmp/frame.jpg")
+VIDEO = Path("/tmp/video.jpg")  # the newest picture of the video for the app's page
+WATCHED = Path("/tmp/watched")  # touched by the server while somebody watches the video
 SIZE = (1280, 720)
-FRAME_US = 200_000  # five pictures a second, which also gives the sensor time in the dark
+VIDEO_SIZE = (960, 540)
+FRAME_US = (200_000, 200_000)  # five pictures a second, which also gives the sensor time in the dark
+VIDEO_US = (33_333, 50_000)  # 20 to 30 pictures a second, depending on the light
+LOOK_EVERY = 0.18  # seconds between pictures that are looked at, short enough to miss none of the five
 SEARCH_EVERY = 0.5  # seconds between searches for a face
-SEARCH_FOR = 10  # seconds the search goes on after the last movement or face
-SHOW_EVERY = 1  # seconds between pictures for the app's page
+SEARCH_FOR = 10  # seconds the search goes on after the last person, face or, without Hailo, movement
+SHOW_EVERY = 1  # seconds between full pictures, from which people are added
+WATCHED_FOR = 3  # seconds the video goes on after the last touch
 
 
 def outline(image: np.ndarray) -> np.ndarray:
@@ -36,8 +47,9 @@ def moved(before: np.ndarray, after: np.ndarray) -> bool:
 class Watcher:
     """What is worth telling about each picture; faces are searched for only while something happens."""
 
-    def __init__(self, faces: Faces) -> None:
+    def __init__(self, faces: Faces, objects: Objects | None = None) -> None:
         self.faces = faces
+        self.objects = objects  # None: movement stands for people
         self.before: np.ndarray | None = None
         self.search_until = 0.0
         self.next_search = 0.0
@@ -46,9 +58,15 @@ class Watcher:
         after = outline(image)
         moving = self.before is None or moved(self.before, after)
         self.before = after
-        if moving:
-            self.search_until = now + SEARCH_FOR
         seen: dict = {"moving": moving}
+        if self.objects:
+            try:
+                seen["objects"] = self.objects.find(image)
+            except HailoError as error:
+                _LOGGER.error("Hailo stopped working, people are noticed by movement now: %s", error)
+                self.objects = None
+        if PERSON in seen["objects"] if "objects" in seen else moving:
+            self.search_until = now + SEARCH_FOR
         if self.next_search <= now < self.search_until:
             self.next_search = now + SEARCH_EVERY
             faces = self.faces.find(image)
@@ -61,20 +79,55 @@ class Watcher:
         return seen
 
 
+def hailo() -> Objects | None:
+    try:
+        objects = Objects()
+    except (HailoError, OSError) as error:
+        _LOGGER.warning("Hailo is not used, people are noticed by movement: %s", error)
+        return None
+    _LOGGER.info("people and objects are found by Hailo")
+    return objects
+
+
+def save(path: Path, image: np.ndarray, quality: int) -> None:
+    part = path.with_suffix(".part")
+    part.write_bytes(cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])[1].tobytes())
+    part.replace(path)
+
+
+def watched() -> bool:
+    try:
+        return time.time() - WATCHED.stat().st_mtime < WATCHED_FOR
+    except FileNotFoundError:
+        return False
+
+
 def main() -> None:
     # the libraries print to the standard output too: send that to the log
     output = os.fdopen(os.dup(1), "w")
     os.dup2(2, 1)
-    from picamera2 import Picamera2
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    from picamera2 import Picamera2, dma_heap
+
+    # Raspberry Pi OS does the same on a Pi 5 with a link named vidbuf_cached. The other heaps share 64 MB with
+    # the display, and there is not always room for the camera.
+    dma_heap.heapNames.insert(0, "/dev/dma_heap/system")
 
     cv2.setNumThreads(2)
-    watcher = Watcher(Faces())
-    next_show = 0.0
-    with Picamera2() as picam:
+    watcher = Watcher(Faces(), None if "--no-hailo" in sys.argv else hailo())
+
+    def look(image: np.ndarray, now: float) -> None:
+        print(json.dumps(watcher.look(image, now)), file=output, flush=True)
+
+    next_show = next_look = 0.0
+    video = False
+    looking = None
+    # looking takes longer than the time between two pictures of the video, so it has its own thread
+    with ThreadPoolExecutor(1) as looker, Picamera2() as picam:
         picam.configure(
             picam.create_video_configuration(
                 {"size": SIZE, "format": "RGB888"},  # blue, green, red in memory, as OpenCV expects
-                controls={"FrameDurationLimits": (FRAME_US, FRAME_US)},
+                controls={"FrameDurationLimits": FRAME_US},
                 buffer_count=3,
             )
         )
@@ -82,12 +135,19 @@ def main() -> None:
         while True:
             image = picam.capture_array("main")
             now = time.monotonic()
+            if video != watched():
+                video = not video
+                picam.set_controls({"FrameDurationLimits": VIDEO_US if video else FRAME_US})
+            if video:
+                save(VIDEO, cv2.resize(image, VIDEO_SIZE), 80)
             if now >= next_show:
                 next_show = now + SHOW_EVERY
-                part = FRAME.with_suffix(".part")
-                part.write_bytes(cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes())
-                part.replace(FRAME)
-            print(json.dumps(watcher.look(image, now)), file=output, flush=True)
+                save(FRAME, image, 90)
+            if now >= next_look and (looking is None or looking.done()):
+                if looking:
+                    looking.result()  # an error ends the process
+                next_look = now + LOOK_EVERY
+                looking = looker.submit(look, image, now)
 
 
 if __name__ == "__main__":

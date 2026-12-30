@@ -24,7 +24,7 @@ A Home Assistant app (formerly "add-on") that tells Home Assistant **who sat dow
 - A Raspberry Pi camera on the CSI connector. Tested with the AI Camera (Sony IMX500), used as an ordinary camera.
 - An MQTT broker, such as the **Mosquitto broker** app, and the MQTT integration.
 
-A Hailo accelerator is not needed and not used yet. A presence sensor is optional.
+Optional: a **Hailo-8L** accelerator. With it the app finds people even when they sit still, and tells Home Assistant about objects you choose, such as a cat or a cell phone. Without it people are noticed by movement. A presence sensor is optional too.
 
 ## Installation
 
@@ -51,6 +51,8 @@ The code of this repository is licensed under [GPL-3.0](LICENSE). The main compo
 |---|---|
 | [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), finds faces | MIT |
 | [SFace](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface), compares faces | Apache-2.0 |
+| [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX), finds people and objects, compiled by [Hailo](https://github.com/hailo-ai/hailo_model_zoo) | Apache-2.0 |
+| [HailoRT](https://github.com/hailo-ai/hailort) | MIT |
 | [OpenCV](https://github.com/opencv/opencv) | Apache-2.0 |
 | [Picamera2](https://github.com/raspberrypi/picamera2) | BSD-2-Clause |
 | [libcamera](https://libcamera.org/) | LGPL-2.1-or-later |

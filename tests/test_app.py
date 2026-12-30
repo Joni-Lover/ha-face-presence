@@ -1,8 +1,10 @@
 """Tests of the app without a camera, models or a broker: faces are made up by FakeFaces."""
 
 import base64
+import ctypes
 import http.client
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -18,6 +20,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "face_presence"))
 import camera  # noqa: E402
 import entities  # noqa: E402
+import objects  # noqa: E402
 import server  # noqa: E402
 from people import People  # noqa: E402
 from presence import NOBODY, STRANGER, Presence  # noqa: E402
@@ -63,6 +66,26 @@ def wait_for(condition, seconds: float = 10) -> None:
         if time.monotonic() > end:
             raise AssertionError("it did not happen in time")
         time.sleep(0.02)
+
+
+class FakeHailo:
+    """Stands for libdetect.so: `scores` is what the chip answers."""
+
+    def __init__(self, status: int = 0, **scores: float) -> None:
+        self.status = status
+        self.scores = scores
+        self.detect_error = mock.Mock(return_value=b"HAILO_ERROR")
+        self.detect_close = mock.Mock()
+
+    def detect_open(self, path: bytes) -> int:
+        return self.status
+
+    def detect(self, image, size, scores, count) -> int:
+        if size.value != 640 * 640 * 3 or count.value != 80:
+            return 2
+        for name, score in self.scores.items():
+            ctypes.cast(scores, ctypes.POINTER(ctypes.c_float))[objects.NAMES.index(name)] = score
+        return self.status
 
 
 class Folder(unittest.TestCase):
@@ -153,6 +176,51 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual([flaw(face()), flaw(face(size=40)), flaw(face(nose=0.05))], [None, "small", "turned"])
 
 
+class HailoTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.faces = FakeFaces()
+        self.faces.found = []
+        self.chip = FakeHailo(cat=0.6, person=0.9, dog=0.4)
+        self.watcher = camera.Watcher(self.faces, objects.Objects(self.chip))
+        self.room = np.full((720, 1280, 3), 90, np.uint8)
+
+    def test_what_is_certain_enough(self) -> None:
+        self.assertEqual(self.watcher.objects.find(self.room), ["person", "cat"])
+
+    def test_a_person_who_sits_still_is_searched_for_a_face(self) -> None:
+        for now in (0, 20, 40):
+            self.assertIn("face", self.watcher.look(self.room, now))
+        self.assertEqual(self.watcher.look(self.room, 60)["objects"], ["person", "cat"])
+
+    def test_movement_without_a_person_is_not_searched(self) -> None:
+        self.chip.scores["person"] = 0.1
+        self.assertEqual(self.watcher.look(self.room, 0), {"moving": True, "objects": ["cat"]})
+
+    def test_movement_is_enough_when_the_chip_fails(self) -> None:
+        self.chip.status = 8
+        with self.assertLogs("face_presence.camera", "ERROR"):
+            seen = self.watcher.look(self.room, 0)
+        self.assertEqual(seen, {"moving": True, "face": None})
+        self.assertEqual(self.watcher.look(self.room, 20), {"moving": False})
+        self.chip.detect_close.assert_called_once()
+
+    def test_no_chip(self) -> None:
+        chip = FakeHailo(status=61)
+        with self.assertRaisesRegex(objects.HailoError, "HAILO_ERROR"):
+            objects.Objects(chip)
+        chip.detect_close.assert_called_once()
+
+    def test_the_picture_fits_the_network(self) -> None:
+        for size in ((720, 1280, 3), (1280, 720, 3)):
+            square = objects.fit(np.full(size, (255, 0, 0), np.uint8))
+            self.assertEqual(square.shape, (640, 640, 3))
+            self.assertEqual((*square[0, 0], *square[639, 639]), (0, 0, 255, 114, 114, 114))
+
+    def test_every_object_can_be_chosen(self) -> None:
+        config = (Path(server.__file__).parent / "config.yaml").read_text("utf-8")
+        self.assertIn(f"- list({'|'.join(objects.NAMES[1:])})", config)
+
+
 class PeopleTest(Folder):
     def setUp(self) -> None:
         super().setUp()
@@ -214,6 +282,8 @@ class AppCase(Folder):
         for target, value in {
             "server.Faces": FakeFaces,
             "server.FRAME": self.folder / "frame.jpg",
+            "server.VIDEO": self.folder / "video.jpg",
+            "server.WATCHED": self.folder / "watched",
             "server.PAUSE": 0.1,
         }.items():
             patcher = mock.patch(target, value)
@@ -263,6 +333,36 @@ class PageTest(AppCase):
         server.FRAME.write_bytes(base64.b64decode(encoded(BLUE)))
         self.assertEqual(self.ask("POST", "/people", {"name": "Ann"})[0], 200)
 
+    def test_the_video(self) -> None:
+        self.assertEqual(self.ask("GET", "/video"), (200, b""))  # the camera does not work
+        self.app.sees = True
+        server.VIDEO.write_bytes(b"old")
+        connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request("GET", "/video")
+        response = connection.getresponse()
+        self.assertEqual(response.headers.get_content_type(), "application/octet-stream")
+        with mock.patch("camera.WATCHED", server.WATCHED):
+            wait_for(camera.watched)
+        time.sleep(0.1)
+        for image in (BLUE, RED):
+            camera.save(server.VIDEO, image, 80)
+            picture = server.VIDEO.read_bytes()
+            self.assertEqual(int.from_bytes(response.read(4)), len(picture))
+            self.assertEqual(response.read(len(picture)), picture)
+        self.app.sees = False
+        self.assertEqual(response.read(), b"")
+        self.app.switch(False)
+        self.assertFalse(server.VIDEO.exists())
+
+    def test_nobody_watches(self) -> None:
+        with mock.patch("camera.WATCHED", server.WATCHED):
+            self.assertFalse(camera.watched())
+            server.WATCHED.touch()
+            self.assertTrue(camera.watched())
+            os.utime(server.WATCHED, (0, 0))
+            self.assertFalse(camera.watched())
+
     def test_bad_requests(self) -> None:
         for body in (b"", b"[]", b"\xff", {"name": "Ann", "picture": "%"}, {"name": "Ann", "picture": "aGVsbG8="}):
             with self.subTest(body):
@@ -301,7 +401,13 @@ class CameraTest(AppCase):
         wait_for(lambda: self.app.state()["person"] == "Ann")
         self.assertEqual(
             self.app.entities.states,
-            {entities.CAMERA: "online", entities.SOMEONE: "ON", entities.PERSON: "Ann", entities.RECOGNITION: "ON"},
+            {
+                entities.CAMERA: "online",
+                entities.SOMEONE: "ON",
+                entities.PERSON: "Ann",
+                entities.RECOGNITION: "ON",
+                entities.HAILO: "offline",
+            },
         )
 
     def test_switched_off_and_on(self) -> None:
@@ -325,6 +431,30 @@ class CameraTest(AppCase):
             self.app.tick()
             process.wait(5)
             wait_for(lambda: self.app.process not in (None, process))
+
+
+class ObjectsTest(AppCase):
+    def test_people_and_chosen_objects(self) -> None:
+        app = server.App(self.folder, 30, objects=["cell phone"])
+        sent = app.entities.states
+        app.observe({"moving": True})
+        self.assertEqual((sent[entities.HAILO], app.state()["objects"]), ("offline", None))
+        for _ in range(3):
+            app.observe({"moving": True, "objects": ["cell phone", "cat"]})
+        self.assertEqual((sent[entities.HAILO], sent["face_presence/object/cell_phone"]), ("online", "ON"))
+        self.assertEqual(sent[entities.SOMEONE], "OFF")
+        for _ in range(3):
+            app.observe({"moving": False, "objects": ["person"]})
+        self.assertEqual(sent[entities.SOMEONE], "ON")
+        app.switch(False)
+        self.assertEqual((sent[entities.SOMEONE], sent["face_presence/object/cell_phone"]), ("OFF", "OFF"))
+
+    def test_sensors_of_other_objects_are_removed(self) -> None:
+        components = entities.device(["cell phone"])["components"]
+        self.assertEqual(components["object_cell_phone"]["name"], "Cell phone")
+        self.assertEqual(components["object_cat"], {"platform": "binary_sensor"})
+        self.assertNotIn("object_person", components)
+        self.assertIn("person", components)
 
 
 class CrashTest(AppCase):

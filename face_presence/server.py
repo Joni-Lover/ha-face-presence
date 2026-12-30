@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -16,6 +17,7 @@ import cv2
 import numpy as np
 
 import entities
+from objects import PERSON
 from people import People
 from presence import Presence
 from vision import Faces
@@ -25,17 +27,20 @@ _LOGGER = logging.getLogger("face_presence")
 HERE = Path(__file__).parent
 DATA = Path("/data")
 FRAME = Path("/tmp/frame.jpg")
+VIDEO = Path("/tmp/video.jpg")
+WATCHED = Path("/tmp/watched")
 PORT = 8099
 # the Supervisor lets only administrators in and forwards the request from this address
 ALLOWED = {"172.30.32.2", "127.0.0.1"}
 MAX_BODY = 16 * 1024 * 1024
 SILENCE = 30  # seconds without a picture after which the camera process is restarted
 PAUSE = 10  # seconds before a restart
+OBJECT_GONE = 10  # seconds without an object after which it is gone
 CAMERA = [sys.executable, str(HERE / "camera.py")]
 
 
 class App:
-    def __init__(self, data: Path, away_delay: float, camera: list[str] = CAMERA) -> None:
+    def __init__(self, data: Path, away_delay: float, camera: list[str] = CAMERA, objects: Iterable[str] = ()) -> None:
         self.lock = threading.RLock()
         self.off = data / "recognition_off"  # the choice survives a restart
         self.enabled = threading.Event()
@@ -43,13 +48,15 @@ class App:
             self.enabled.set()
         self.people = People(data / "people", Faces())
         self.presence = Presence(away_delay)
-        self.entities = entities.Entities(self.switch)
+        self.objects = {name: Presence(OBJECT_GONE) for name in objects}  # the chosen ones
+        self.entities = entities.Entities(self.switch, self.objects)
         self.command = camera
         self.process: subprocess.Popen | None = None
         self.heard = 0.0  # when the camera process last said something
         self.sees = False  # the camera works
         self.face: str | None = None  # the last face: good, small, turned
         self.similarity: float | None = None
+        self.visible: list[str] | None = None  # everything Hailo sees, None without Hailo
 
     def switch(self, on: bool) -> None:
         with self.lock:
@@ -65,9 +72,11 @@ class App:
             self.publish()
 
     def _forget(self) -> None:
-        self.presence.leave()
-        self.face = self.similarity = None
+        for presence in (self.presence, *self.objects.values()):
+            presence.leave()
+        self.face = self.similarity = self.visible = None
         FRAME.unlink(missing_ok=True)
+        VIDEO.unlink(missing_ok=True)
 
     def observe(self, seen: dict) -> None:
         """One line of the camera process."""
@@ -82,13 +91,18 @@ class App:
                 self.similarity = None
             if "vector" in seen:
                 identity, self.similarity = self.people.who(np.array(seen["vector"]))
-            self.presence.observe(now, seen["moving"], bool(seen.get("face")), identity)
+            self.visible = seen.get("objects")
+            active = seen["moving"] if self.visible is None else PERSON in self.visible
+            self.presence.observe(now, active, bool(seen.get("face")), identity)
+            for name, presence in self.objects.items():
+                presence.observe(now, name in (self.visible or ()), False, None)
             self.publish()
 
     def tick(self) -> None:
         with self.lock:
             now = time.monotonic()
-            self.presence.tick(now)
+            for presence in (self.presence, *self.objects.values()):
+                presence.tick(now)
             if self.process and now - self.heard > SILENCE:
                 _LOGGER.error("no picture for %d seconds, the camera is restarted", SILENCE)
                 self.process.kill()
@@ -102,7 +116,9 @@ class App:
                 entities.SOMEONE: "ON" if self.presence.someone else "OFF",
                 entities.PERSON: self.presence.person,
                 entities.RECOGNITION: "ON" if on else "OFF",
+                entities.HAILO: "online" if self.visible is not None or not on else "offline",
             }
+            | {entities.object_topic(name): "ON" if thing.someone else "OFF" for name, thing in self.objects.items()}
         )
 
     def state(self) -> dict:
@@ -115,6 +131,7 @@ class App:
                 "person": self.presence.person,
                 "face": self.face,
                 "similarity": self.similarity,
+                "objects": self.visible,
                 "people": [
                     {"id": key, "name": person.name, "pictures": len(person.vectors)}
                     for key, person in self.people.people.items()
@@ -137,6 +154,7 @@ class App:
             with self.lock:
                 self.process = None
                 self.sees = False
+                self.visible = None
                 self.publish()
             if self.enabled.is_set():
                 _LOGGER.error("the camera process ended with code %d, next try in %d seconds", code, PAUSE)
@@ -182,8 +200,8 @@ class Page(BaseHTTPRequestHandler):
                 self.answer((HERE / "page.html").read_bytes(), "text/html; charset=utf-8")
             case ["state"]:
                 self.answer_json(self.app.state())
-            case ["frame.jpg"]:
-                self.picture(read(FRAME))
+            case ["video"]:
+                self.video()
             case ["people", key]:
                 self.picture(self.app.people.picture(key))
             case _:
@@ -194,6 +212,28 @@ class Page(BaseHTTPRequestHandler):
             self.answer(body, "image/jpeg")
         else:
             self.send_error(404)
+
+    def video(self) -> None:
+        """The newest picture again and again, until the page is closed or the camera stops.
+
+        Each one comes after its length in four bytes. The usual multipart/x-mixed-replace does not work here:
+        Home Assistant forwards its content type without the boundary. A slow connection gets fewer pictures.
+        """
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        sent = changed(VIDEO)  # left over from the last time
+        try:
+            while self.app.enabled.is_set() and self.app.sees:
+                WATCHED.touch()
+                newest = changed(VIDEO)
+                if newest != sent and (picture := read(VIDEO)):
+                    sent = newest
+                    self.wfile.write(len(picture).to_bytes(4) + picture)
+                time.sleep(0.005)
+        except ConnectionError:
+            pass  # the page was closed
 
     def do_POST(self) -> None:
         try:
@@ -237,11 +277,19 @@ def read(path: Path) -> bytes | None:
         return None
 
 
+def changed(path: Path) -> int | None:
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
 def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # how the Supervisor stops the app
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     options = json.loads(read(DATA / "options.json") or "{}")
-    app = App(DATA, options.get("away_delay", 30))
+    camera = CAMERA if options.get("hailo", True) else [*CAMERA, "--no-hailo"]
+    app = App(DATA, options.get("away_delay", 30), camera, options.get("objects", ()))
     _LOGGER.info("ready: %d people known", len(app.people.people))
     Page.app = app
     app.entities.start()
