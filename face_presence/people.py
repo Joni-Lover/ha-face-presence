@@ -12,7 +12,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from presence import NOBODY, STRANGER
+from presence import NOBODY, SOMEONE, STRANGER
 from vision import Faces, flaw
 
 _LOGGER = logging.getLogger(__name__)
@@ -52,7 +52,7 @@ class People:
     def add(self, name: str, image: np.ndarray | None) -> None:
         """Add a picture of a new or a known person."""
         name = " ".join(name.split())
-        if not name or len(name) > MAX_NAME or name.lower() in (NOBODY, STRANGER):
+        if not name or len(name) > MAX_NAME or name.lower() in (NOBODY, SOMEONE, STRANGER):
             raise ValueError("bad_name")
         picture = crop(image, self.find(image))
         encoded = cv2.imencode(".jpg", picture, [cv2.IMWRITE_JPEG_QUALITY, 95])[1]

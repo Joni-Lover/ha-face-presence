@@ -466,6 +466,7 @@ class PeopleTest(Folder):
             ("bad_name", " ", BLUE, [face()]),
             ("bad_name", "x" * 41, BLUE, [face()]),
             ("bad_name", "Nobody", BLUE, [face()]),
+            ("bad_name", "Someone", BLUE, [face()]),
             ("not_a_picture", "Ann", None, [face()]),
             ("no_face", "Ann", BLUE, []),
             ("small", "Ann", BLUE, [face(size=40)]),
