@@ -1,0 +1,13 @@
+# Pictures of people never belong here
+*.jpg
+*.jpeg
+
+# Models are downloaded during the image build
+*.onnx
+*.hef
+*.rpk
+*.fpk
+
+__pycache__/
+.venv/
+.env

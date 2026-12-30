@@ -1,0 +1,4 @@
+configuration:
+  away_delay:
+    name: Delay before "nobody"
+    description: Seconds without movement and faces after which the app decides that everybody has left.

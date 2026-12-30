@@ -1,0 +1,152 @@
+"""The entities in Home Assistant, through MQTT discovery."""
+
+import http.client
+import json
+import logging
+import os
+import socket
+import threading
+import time
+from collections.abc import Callable, Mapping
+
+import paho.mqtt.client as mqtt
+
+_LOGGER = logging.getLogger(__name__)
+
+BASE = "face_presence"
+STATUS = f"{BASE}/status"
+CAMERA = f"{BASE}/camera"
+SOMEONE = f"{BASE}/someone"
+PERSON = f"{BASE}/person"
+RECOGNITION = f"{BASE}/recognition"
+SET_RECOGNITION = f"{RECOGNITION}/set"
+DISCOVERY = f"homeassistant/device/{BASE}/config"
+RETRY = 60  # seconds; the broker can be installed after this app
+
+_APP = [{"topic": STATUS}]
+_APP_AND_CAMERA = [{"topic": STATUS}, {"topic": CAMERA}]
+DEVICE = {
+    "device": {"identifiers": [BASE], "name": "Face Presence"},
+    "origin": {"name": "Face Presence", "support_url": "https://github.com/Joni-Lover/ha-face-presence"},
+    "components": {
+        "someone": {
+            "platform": "binary_sensor",
+            "unique_id": f"{BASE}_someone",
+            "name": "Someone",
+            "device_class": "occupancy",
+            "state_topic": SOMEONE,
+            "availability": _APP_AND_CAMERA,
+            "availability_mode": "all",
+        },
+        "person": {
+            "platform": "sensor",
+            "unique_id": f"{BASE}_person",
+            "name": "Person",
+            "icon": "mdi:face-recognition",
+            "state_topic": PERSON,
+            "availability": _APP_AND_CAMERA,
+            "availability_mode": "all",
+        },
+        "recognition": {
+            "platform": "switch",
+            "unique_id": f"{BASE}_recognition",
+            "name": "Recognition",
+            "icon": "mdi:cctv",
+            "state_topic": RECOGNITION,
+            "command_topic": SET_RECOGNITION,
+            "availability": _APP,
+        },
+    },
+}
+
+
+class UnixConnection(http.client.HTTPConnection):
+    """HTTP over the Unix socket the Supervisor gives every app."""
+
+    def __init__(self, path: str) -> None:
+        super().__init__("localhost", timeout=30)
+        self.path = path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+def supervisor(environ: Mapping[str, str]) -> tuple[http.client.HTTPConnection, dict[str, str]] | None:
+    """The connection to the Supervisor API, None outside Home Assistant."""
+    if path := environ.get("SUPERVISOR_SOCKET"):
+        return UnixConnection(path), {}  # the socket identifies the app, no token
+    if token := environ.get("SUPERVISOR_TOKEN"):  # Supervisors without the socket
+        return http.client.HTTPConnection("supervisor", timeout=30), {"Authorization": f"Bearer {token}"}
+    return None
+
+
+def broker() -> dict | None:
+    """Address and login of the MQTT broker, None when there is none."""
+    if not (target := supervisor(os.environ)):
+        return None
+    connection, headers = target
+    try:
+        connection.request("GET", "/services/mqtt", headers=headers)
+        response = connection.getresponse()
+        answer = json.loads(response.read())
+        return answer["data"] if response.status == 200 else None
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        _LOGGER.error("the Supervisor does not answer: %s", error)
+        return None
+    finally:
+        connection.close()
+
+
+class Entities:
+    def __init__(self, switched: Callable[[bool], None]) -> None:
+        self.switched = switched
+        self.connected = False
+        self.states: dict[str, str] = {}
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=BASE)
+        self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
+        self.client.on_message = self._on_message
+        self.client.will_set(STATUS, "offline", retain=True)
+
+    def start(self) -> None:
+        threading.Thread(target=self._start, daemon=True).start()
+
+    def _start(self) -> None:
+        if not (login := broker()):
+            _LOGGER.warning("no MQTT broker: the entities appear once one is installed, for example Mosquitto")
+            while not (login := broker()):
+                time.sleep(RETRY)
+        self.client.username_pw_set(login.get("username"), login.get("password"))
+        if login.get("ssl"):
+            self.client.tls_set()
+        self.client.connect_async(login["host"], int(login["port"]))
+        self.client.loop_forever(retry_first_connection=True)
+
+    def publish(self, states: dict[str, str]) -> None:
+        """Send what has changed."""
+        for topic, payload in states.items():
+            if self.states.get(topic) != payload:
+                self.states[topic] = payload
+                if self.connected:
+                    self.client.publish(topic, payload, qos=1, retain=True)
+
+    def _on_connect(self, client: mqtt.Client, userdata, flags, reason, properties) -> None:
+        if reason.is_failure:
+            _LOGGER.error("the MQTT broker refuses the connection: %s", reason)
+            return
+        _LOGGER.info("connected to the MQTT broker")
+        client.subscribe(SET_RECOGNITION, qos=1)
+        client.publish(DISCOVERY, json.dumps(DEVICE), qos=1, retain=True)
+        self.connected = True
+        for topic, payload in list(self.states.items()):
+            client.publish(topic, payload, qos=1, retain=True)
+        client.publish(STATUS, "online", qos=1, retain=True)
+
+    def _on_disconnect(self, client: mqtt.Client, userdata, flags, reason, properties) -> None:
+        self.connected = False
+
+    def _on_message(self, client: mqtt.Client, userdata, message: mqtt.MQTTMessage) -> None:
+        if message.payload in (b"ON", b"OFF"):
+            self.switched(message.payload == b"ON")

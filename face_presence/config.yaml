@@ -1,0 +1,32 @@
+# https://developers.home-assistant.io/docs/apps/configuration
+name: Face Presence
+version: "0.1.1"
+slug: face_presence
+description: Tells Home Assistant who is at the desk
+url: https://github.com/Joni-Lover/ha-face-presence
+stage: experimental
+arch:
+  - aarch64
+# the login of the MQTT broker is asked for over the Unix socket, so the app needs no API token
+supervisor_api_tcp: false
+services:
+  - mqtt:want
+# only administrators can open the page
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:face-recognition
+# /dev/video*, /dev/v4l-subdev* and /dev/media*
+video: true
+# libcamera finds the camera through udev
+udev: true
+# missing devices are skipped by the Supervisor
+devices:
+  - /dev/dma_heap/vidbuf_cached
+  - /dev/dma_heap/linux,cma
+  - /dev/dma_heap/default_cma_region
+# live pictures are kept in memory only
+tmpfs: true
+options:
+  away_delay: 30
+schema:
+  away_delay: int(5,3600)

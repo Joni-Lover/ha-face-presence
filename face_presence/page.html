@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Face Presence</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#101413);--ink:light-dark(#101413,#eef2f0);--soft:light-dark(#5a6562,#9aa6a2);--field:light-dark(#eef2f0,#1b2220);--main:light-dark(#0b6b57,#4fd1b0);--on-main:light-dark(#fff,#06231c);--bad:light-dark(#b3261e,#ff9d94)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:clamp(16px,3vw,40px);max-width:1240px;margin:auto;padding:clamp(16px,3vw,40px)}
+h1{font-size:clamp(28px,4vw,44px);line-height:1.1;margin:0;overflow-wrap:anywhere}
+h2{font-size:20px;margin:0 0 12px}
+p{margin:0}
+.view{position:relative;aspect-ratio:16/9;background:#0a0d0c;border-radius:12px;overflow:hidden;display:grid;place-items:center;color:#c9d2cf;text-align:center}
+.view img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.view p{padding:16px}
+.now{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-top:16px}
+.soft{color:var(--soft)}
+.warn{color:var(--bad);margin-top:12px}
+section{margin-bottom:32px}
+label{display:block;margin-bottom:6px}
+input[type=text]{width:100%;min-height:44px;padding:0 12px;font:inherit;color:inherit;background:var(--field);border:1px solid var(--soft);border-radius:8px}
+button{min-height:44px;padding:0 16px;font:inherit;border:0;border-radius:8px;background:var(--field);color:var(--ink);cursor:pointer}
+button.main{background:var(--main);color:var(--on-main);font-weight:600}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:3px solid var(--main);outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+#message{min-height:1.5em}
+#message.bad{color:var(--bad)}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;align-items:center;gap:12px;padding:10px 0}
+li img{width:56px;height:56px;border-radius:8px;object-fit:cover;background:var(--field)}
+li div{flex:1;overflow-wrap:anywhere}
+@media(max-width:760px){main{grid-template-columns:minmax(0,1fr)}}
+</style>
+<main>
+  <div>
+    <div class="view"><p id="empty"></p><img id="frame" alt="" hidden></div>
+    <div class="now">
+      <div aria-live="polite"><h1 id="who">…</h1><p id="detail" class="soft"></p></div>
+      <button id="recognition"></button>
+    </div>
+    <p id="mqtt" class="warn" hidden></p>
+  </div>
+  <div>
+    <section>
+      <h2 data-t="add"></h2>
+      <form id="form">
+        <label for="name" data-t="name"></label>
+        <input id="name" type="text" maxlength="40" list="names" autocomplete="off" required>
+        <datalist id="names"></datalist>
+        <div class="row">
+          <button class="main" id="take" data-t="take"></button>
+          <button type="button" id="choose" data-t="choose"></button>
+          <input id="file" type="file" accept="image/*" hidden>
+        </div>
+      </form>
+      <p id="message" role="status"></p>
+      <p class="soft" data-t="advice"></p>
+    </section>
+    <section>
+      <h2 data-t="people"></h2>
+      <p id="none" class="soft" data-t="none"></p>
+      <ul id="list"></ul>
+    </section>
+  </div>
+</main>
+<script>
+{
+const TEXTS = {
+  en: {
+    add: "Add a person", name: "Name", take: "Take a picture", choose: "Choose a file", people: "People", none: "Nobody has been added yet.",
+    advice: "Three to five pictures of each person work best: straight, slightly turned, in day and evening light. Ask people before you add them.",
+    nobody: "Nobody is here", stranger: "Somebody unknown", someone: "Someone is here", off: "Recognition is off", turnOff: "Turn off", turnOn: "Turn on",
+    starting: "The camera is starting. If this stays, look at the app's log.", offView: "The camera is off", noFace: "No face in the picture",
+    small: "The face is too far away", turned: "Please look at the camera", good: "The face is clearly visible", similar: "similarity",
+    mqtt: "There is no connection to MQTT, so Home Assistant gets no entities. Install a broker, for example the Mosquitto app.",
+    remove: "Delete", sure: "Delete all pictures of this person?", pictures: "pictures", saved: "Saved. Add another one from a different angle.", busy: "Looking at the picture…",
+    errors: { no_picture: "There is no picture from the camera.", not_a_picture: "This file is not a picture that can be read.", no_face: "No face was found in the picture.",
+      small: "The face is too small. Come closer.", turned: "The face is turned too far. Look at the camera.", several_faces: "There are several faces. Only one person may be in the picture.",
+      bad_name: "This name cannot be used.", enough_pictures: "This person already has 20 pictures.", too_big: "The file is too big.", other: "That did not work. Look at the app's log." },
+  },
+  ru: {
+    add: "Добавить человека", name: "Имя", take: "Сделать снимок", choose: "Выбрать файл", people: "Люди", none: "Пока никто не добавлен.",
+    advice: "Лучше всего 3–5 снимков каждого: прямо, с небольшим поворотом, при дневном и вечернем свете. Спросите согласие тех, кого добавляете.",
+    nobody: "Никого нет", stranger: "Кто-то незнакомый", someone: "Кто-то здесь", off: "Распознавание выключено", turnOff: "Выключить", turnOn: "Включить",
+    starting: "Камера запускается. Если надпись не исчезает, посмотрите журнал приложения.", offView: "Камера выключена", noFace: "Лица в кадре нет",
+    small: "Лицо слишком далеко", turned: "Посмотрите в камеру", good: "Лицо хорошо видно", similar: "сходство",
+    mqtt: "Нет связи с MQTT, поэтому датчиков в Home Assistant нет. Установите брокер, например приложение Mosquitto.",
+    remove: "Удалить", sure: "Удалить все снимки этого человека?", pictures: "снимков", saved: "Сохранено. Добавьте ещё один под другим углом.", busy: "Проверяю снимок…",
+    errors: { no_picture: "С камеры нет снимка.", not_a_picture: "Этот файл не удалось прочитать как снимок.", no_face: "Лицо на снимке не найдено.",
+      small: "Лицо слишком мелкое. Подойдите ближе.", turned: "Лицо слишком повёрнуто. Посмотрите в камеру.", several_faces: "На снимке несколько лиц, а должен быть один человек.",
+      bad_name: "Такое имя использовать нельзя.", enough_pictures: "У этого человека уже 20 снимков.", too_big: "Файл слишком большой.", other: "Не получилось. Посмотрите журнал приложения." },
+  },
+};
+const language = navigator.language.startsWith("ru") ? "ru" : "en";
+const t = TEXTS[language];
+const $ = (id) => document.getElementById(id);
+document.documentElement.lang = language;
+for (const element of document.querySelectorAll("[data-t]")) element.textContent = t[element.dataset.t];
+
+let state = null;
+let shown = "";  // the list is rebuilt only when it changes
+
+function draw() {
+  const { recognition, camera, someone, person, face, similarity, people } = state;
+  $("who").textContent = !recognition ? t.off : !someone ? t.nobody : person === "nobody" ? t.someone : person === "stranger" ? t.stranger : person;
+  $("detail").textContent = !recognition || !camera ? "" : (t[face] || t.noFace) + (similarity === null ? "" : ` · ${t.similar} ${Math.max(0, similarity).toFixed(2)}`);
+  $("recognition").textContent = recognition ? t.turnOff : t.turnOn;
+  $("empty").textContent = recognition ? t.starting : t.offView;
+  $("take").disabled = !camera || !recognition;
+  $("mqtt").textContent = t.mqtt;
+  $("mqtt").hidden = state.mqtt;
+  if (!camera || !recognition) $("frame").hidden = true;
+  $("none").hidden = people.length > 0;
+  if (shown === JSON.stringify(people)) return;
+  shown = JSON.stringify(people);
+  $("names").replaceChildren(...people.map(({ name }) => new Option(name, name)));
+  $("list").replaceChildren(...people.map(({ id, name, pictures }) => {
+    const row = document.createElement("li");
+    const picture = Object.assign(new Image(), { src: `people/${id}`, alt: "" });
+    const text = document.createElement("div");
+    const count = Object.assign(document.createElement("span"), { className: "soft", textContent: `${t.pictures}: ${pictures}` });
+    text.append(name, document.createElement("br"), count);
+    const remove = Object.assign(document.createElement("button"), { textContent: t.remove });
+    remove.setAttribute("aria-label", `${t.remove}: ${name}`);
+    remove.onclick = async () => {
+      if (confirm(`${name}: ${t.sure}`)) { await fetch(`people/${id}`, { method: "DELETE" }); await refresh(); }
+    };
+    row.append(picture, text, remove);
+    return row;
+  }));
+}
+
+async function refresh() {
+  state = await (await fetch("state")).json();
+  draw();
+}
+
+async function loop() {
+  if (!document.hidden) {
+    try {
+      await refresh();
+      if (state.camera && state.recognition) {
+        const next = new Image();
+        next.src = `frame.jpg?${Date.now()}`;
+        await next.decode();
+        $("frame").src = next.src;
+        $("frame").hidden = false;
+      }
+    } catch { /* the app is restarting or there is no picture yet */ }
+  }
+  setTimeout(loop, 1000);
+}
+
+function say(text, bad = false) {
+  $("message").textContent = text;
+  $("message").className = bad ? "bad" : "";
+}
+
+async function add(picture) {
+  if (!$("form").reportValidity()) return;
+  say(t.busy);
+  try {
+    const answer = await fetch("people", { method: "POST", body: JSON.stringify({ name: $("name").value, picture }) });
+    const { error } = await answer.json();
+    say(error ? t.errors[error] || t.errors.other : t.saved, Boolean(error));
+    await refresh();
+  } catch { say(t.errors.other, true); }
+}
+
+$("form").onsubmit = (event) => { event.preventDefault(); add(null); };
+$("choose").onclick = () => { if ($("form").reportValidity()) $("file").click(); };
+$("file").onchange = () => {
+  const [file] = $("file").files;
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => add(reader.result.split(",")[1]);
+  reader.readAsDataURL(file);
+  $("file").value = "";
+};
+$("recognition").onclick = async () => {
+  await fetch("recognition", { method: "POST", body: JSON.stringify({ on: !state.recognition }) });
+  await refresh();
+};
+loop();
+}
+</script>

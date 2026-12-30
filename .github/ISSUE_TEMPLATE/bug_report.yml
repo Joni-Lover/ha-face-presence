@@ -1,0 +1,29 @@
+name: Bug report
+description: Something does not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Please do not attach pictures of people. Issues are public.
+  - type: textarea
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you got.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: App version
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Home Assistant, hardware and camera
+      placeholder: Home Assistant OS 18.5, Core 2026.12, Raspberry Pi 5 8 GB, AI Camera (IMX500)
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: App log
+      description: Settings → Apps → Face Presence → Log. For a camera problem, the report of the hardware check helps too.
+      render: text
