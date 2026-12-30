@@ -13,7 +13,6 @@ services:
   - mqtt:want
 # only administrators can open the page
 ingress: true
-ingress_port: 8099
 panel_icon: mdi:face-recognition
 # /dev/video*, /dev/v4l-subdev* and /dev/media*
 video: true
