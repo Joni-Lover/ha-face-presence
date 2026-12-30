@@ -19,7 +19,7 @@ Each layer runs only when the one before it has found something, so an empty roo
 |---|---|---|---|
 | 1. Someone in the picture | YOLOX on Hailo, later perhaps a network inside the Sony IMX500 | difference between small frames | five times a second, all the time |
 | 2. Find the face | – | YuNet | twice a second, only while someone is there |
-| 3. Describe the face | – | SFace | for every face that is large enough and looks at the camera |
+| 3. Describe the face | ArcFace R50 on Hailo, only when it is chosen in the options | SFace | for every face that is large enough and looks at the camera |
 | 4. Decide | – | several matching frames in a row, a delay before "gone" | with layer 3 |
 
 The IMX500 runs one network at a time and no face network is available for it, so it gets layer 1. It delivers the picture together with the result, so layers 2 and 3 use the same frame.
@@ -36,7 +36,7 @@ The version of layer 1 is chosen at start: Hailo if it works, otherwise the CPU,
 | HailoRT must be exactly the version of the host driver (4.21.0 in Home Assistant OS 18.5) | It is pinned. After an OS update that changes the driver, the app continues on the CPU until its own update |
 | The published Python module of HailoRT 4.21.0 is built for numpy 1, which does not exist for Python 3.13 of Debian 13 | `detect.c`, a small library over the C interface of HailoRT, returns the best score of each class. It is compiled during the image build |
 | Without the HailoRT service one process owns the chip | Another app using Hailo (Whisper, Frigate) means the CPU here. Documented, not worked around |
-| The weights of InsightFace (SCRFD, ArcFace) are for non-commercial research only. The model zoo of Hailo lists them as MIT, which is the license of their code | Faces stay on the CPU with YuNet (MIT) and SFace (Apache-2.0), see [Models for Hailo](#models-for-hailo) |
+| The weights of InsightFace (SCRFD, ArcFace) are for non-commercial research only. The model zoo of Hailo lists them as MIT, which is the license of their code | YuNet (MIT) and SFace (Apache-2.0) on the CPU are the default. ArcFace is not part of the image: the app downloads it from Hailo when somebody chooses it and so accepts the terms |
 | Descriptions of different models cannot be compared | Only the pictures of faces are stored. They are described again at every start |
 | Home Assistant OS reserves only 64 MB of contiguous memory (CMA) and shares it with the display. On a Pi 5 Raspberry Pi OS takes camera buffers from normal memory through a link that Home Assistant OS does not have | `camera.py` asks for `/dev/dma_heap/system` first |
 | Camera and Hailo libraries can crash or hang | `camera.py` runs in a separate process and tells the server one JSON line per picture. The server restarts it when it ends or is silent for 30 seconds |
@@ -50,7 +50,8 @@ Raspberry Pi 5 (8 GB), Home Assistant OS 18.5, 2026-12-29, with the hardware che
 |---|---|
 | Camera, 1280x720 | 31.5 frames a second |
 | Find faces on the CPU (YuNet, 640x360) | 30 ms a picture |
-| Describe a face on the CPU (SFace) | not measured yet: no face was found in the picture |
+| Describe a face on the CPU (SFace) | 180 ms |
+| Describe a face on the Hailo-8L (ArcFace R50) | 29 ms, while YOLOX shares the chip |
 | Hailo-8L, MobileNetV2 | about 418 pictures a second, 2.2 ms each |
 | The whole app 0.1.0 with someone in the picture | 2.3% of the processor, 207 MB of memory (one sample) |
 | The whole app 0.2.0 with Hailo and someone in the picture | 3.0% and 3.8% of the processor, 352 and 383 MB of memory (two samples) |
@@ -70,7 +71,8 @@ From the [model zoo](https://github.com/hailo-ai/hailo_model_zoo/tree/v2.15/docs
 | | YOLOv8, v11 | 44.0 and 45.4 mAP (S), 109 and 91 | AGPL-3.0 | not needed with the two above |
 | Faces | SCRFD 2.5G | 76.3 mAP, 200 | weights for research only | not used |
 | | RetinaFace MobileNet | 81.3 mAP, 75 | MIT | possible; finds smaller faces, but those are too small to compare |
-| Whose face | ArcFace MobileFaceNet | 99.4 % LFW, 1666 | weights for research only | not used |
+| Whose face | ArcFace R50 | 99.7 % LFW, 92 | weights for research only | an option, downloaded by the user |
+| | ArcFace MobileFaceNet | 99.4 % LFW, 1666 | weights for research only | not used, no better than SFace |
 | Pose | CenterPose, YOLOv8-Pose S | 53.4 and 56.4 mAP, 56 and 107 | MIT, AGPL-3.0 | no entity needs it yet |
 
 ## Home Assistant side
@@ -84,10 +86,14 @@ From the [model zoo](https://github.com/hailo-ai/hailo_model_zoo/tree/v2.15/docs
 ## Decision
 
 - **Someone** turns on at once when a face is seen, or after three moving pictures in a row. A change of nearly the whole picture is the light, not a person. It turns off after the delay from the options (30 seconds) without movement and faces.
-- **Person** changes when three of the last five comparable faces have the same name; `stranger` needs all five. The name stays while someone is there, also when the face is turned away.
-- Faces smaller than 60 pixels or turned to the side only count as someone.
+- Each person is followed by the box YOLOX draws: boxes that overlap by 0.3 or more in two pictures are the same person, and for half a second also a box of similar size whose centre is within half a width of the old one, because people walk. A new box takes the place of the nearest person without a name who has just been lost; a person with a name is never replaced like that, so the name cannot pass on. A box that lies within another of similar size (head and shoulders within the whole figure) is not counted; a much smaller one is somebody behind. A new person needs a score of 0.7, a known one 0.5. After five seconds without a box the person is gone. Without Hailo the space around a face takes the place of the box.
+- A name belongs to one followed person: the smallest box around the face. It changes when three of the last five comparable faces of that person have the same name; `stranger` needs all five. It stays when the face is turned away and goes with the person. Two people who cross closely can swap names until their faces are compared again.
+- With SFace, faces smaller than 60 pixels or turned to the side only count as someone. ArcFace compares them too, but they need a similarity of 0.4 and never make a `stranger`: in a real room a known person had 0.37 to 0.56 at 35 to 60 pixels or turned, somebody else 0.22 at most in 298 pictures.
+- The camera gives 1280x960, the whole sensor. 16:9 cuts an eighth off the top and the bottom, and with it the head of a person who sits close.
 - Two faces are the same person from a similarity of 0.363, the value recommended for SFace. In a test with portraits of three astronauts, the same person had 0.68 or more and different people 0.11 or less. Pictures from a real desk will be less clear.
-- With several people in the picture the largest face counts.
+- For ArcFace R50 the limit is 0.35. With the same portraits and five pictures of one person at a desk, the same person had 0.69 or more and different people 0.07 or less (SFace: 0.54 and 0.18).
+- The camera process owns the chip, so it compares the faces and describes the stored pictures itself. The server only adds and deletes pictures.
+- With several known people the nearest one, by the size of the box, is **Person**. Another one has to be 1.5 times larger to take over. **People** lists everybody.
 - A portrait on the wall in view of the camera is a face too. Point the camera so that it does not see one.
 
 ## Presence sensor
@@ -156,7 +162,7 @@ To calibrate: sit still and raise the hold time until the sensor stays on, then 
 
 ## Privacy
 
-- Pictures and descriptions stay on the device. Live pictures are kept in memory, never on disk.
+- Pictures and descriptions stay on the device. Live pictures are kept in memory, never on disk. Only with the option "Allow snapshots", off by default, a button sends one picture through MQTT to Home Assistant; it is not retained by the broker.
 - Enrolment pictures are stored in `/data`. That puts them in Home Assistant backups, which the documentation has to say.
 - A person is recognized only after being added by an administrator. Everybody else is `stranger` and nothing about them is stored.
 - A photo can fool a plain camera. The documentation must say that the result is not for locks and alarms.

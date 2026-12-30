@@ -11,7 +11,7 @@ A Home Assistant app (formerly "add-on") that tells Home Assistant **who sat dow
 
 ## What you get
 
-- Three entities through MQTT: **Someone** (occupancy), **Person** (a name, `stranger` or `nobody`) and the switch **Recognition**, which also turns the camera off.
+- Four entities through MQTT: **Someone** (occupancy), **Person** (a name, `stranger` or `nobody`), **People** (everybody in the picture) and the switch **Recognition**, which also turns the camera off.
 - A page inside Home Assistant to add people with a few pictures. Only administrators can open it.
 - No cloud and no accounts: pictures stay on your device.
 - Little load: about 2 % of the processor and 200 MB of memory on a Raspberry Pi 5 (one sample).

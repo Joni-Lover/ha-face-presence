@@ -3,6 +3,7 @@
 It is separate from the server because the camera libraries can crash or hang.
 """
 
+import argparse
 import json
 import logging
 import os
@@ -14,7 +15,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from arcface import ArcFace
 from objects import PERSON, HailoError, Objects
+from people import Known
 from vision import Faces, flaw
 
 _LOGGER = logging.getLogger("face_presence.camera")
@@ -22,13 +25,14 @@ _LOGGER = logging.getLogger("face_presence.camera")
 FRAME = Path("/tmp/frame.jpg")
 VIDEO = Path("/tmp/video.jpg")  # the newest picture of the video for the app's page
 WATCHED = Path("/tmp/watched")  # touched by the server while somebody watches the video
-SIZE = (1280, 720)
-VIDEO_SIZE = (960, 540)
+SIZE = (1280, 960)  # all the sensor sees; 16:9 would cut off the head of who sits close
+VIDEO_SIZE = (960, 720)
 FRAME_US = (200_000, 200_000)  # five pictures a second, which also gives the sensor time in the dark
 VIDEO_US = (33_333, 50_000)  # 20 to 30 pictures a second, depending on the light
 LOOK_EVERY = 0.18  # seconds between pictures that are looked at, short enough to miss none of the five
 SEARCH_EVERY = 0.5  # seconds between searches for a face
 SEARCH_FOR = 10  # seconds the search goes on after the last person, face or, without Hailo, movement
+MAX_FACES = 5  # the largest ones are compared
 SHOW_EVERY = 1  # seconds between full pictures, from which people are added
 WATCHED_FOR = 3  # seconds the video goes on after the last touch
 
@@ -47,8 +51,9 @@ def moved(before: np.ndarray, after: np.ndarray) -> bool:
 class Watcher:
     """What is worth telling about each picture; faces are searched for only while something happens."""
 
-    def __init__(self, faces: Faces, objects: Objects | None = None) -> None:
+    def __init__(self, faces: Faces, known: Known, objects: Objects | None = None) -> None:
         self.faces = faces
+        self.known = known
         self.objects = objects  # None: movement stands for people
         self.before: np.ndarray | None = None
         self.search_until = 0.0
@@ -61,10 +66,9 @@ class Watcher:
         seen: dict = {"moving": moving}
         if self.objects:
             try:
-                seen["objects"] = self.objects.find(image)
+                seen["objects"], seen["people"] = self.objects.find(image)
             except HailoError as error:
-                _LOGGER.error("Hailo stopped working, people are noticed by movement now: %s", error)
-                self.objects = None
+                self.leave_hailo(error)
         if PERSON in seen["objects"] if "objects" in seen else moving:
             self.search_until = now + SEARCH_FOR
         if self.next_search <= now < self.search_until:
@@ -74,9 +78,33 @@ class Watcher:
             if faces:
                 self.search_until = now + SEARCH_FOR
                 seen["face"] = flaw(faces[0]) or "good"
-                if seen["face"] == "good":
-                    seen["vector"] = [round(float(value), 5) for value in self.faces.describe(image, faces[0])]
+                try:
+                    seen["faces"] = self.compare(image, faces)
+                except HailoError as error:
+                    self.leave_hailo(error)
+                    seen["faces"] = self.compare(image, faces)
         return seen
+
+    def compare(self, image: np.ndarray, faces: list[np.ndarray]) -> list[tuple[str | None, float | None, list]]:
+        """Name, similarity and box of each face; no name for a face that cannot be compared.
+
+        A small or turned face can tell who somebody is, but not that somebody is a stranger.
+        """
+        self.known.update()
+        compared = []
+        for face in faces[:MAX_FACES]:
+            enough = self.known.describer.same_flawed_person if flaw(face) else 0
+            name, similarity = (None, None) if enough is None else self.known.who(image, face)
+            if enough and similarity < enough:
+                name, similarity = None, None
+            x, y, width, height = (float(value) for value in face[:4] / max(image.shape))
+            compared.append((name, similarity, [round(value, 3) for value in (x, y, x + width, y + height)]))
+        return compared
+
+    def leave_hailo(self, error: HailoError) -> None:
+        _LOGGER.error("Hailo stopped working, movement and SFace on the CPU are used now: %s", error)
+        self.objects = None
+        self.known = Known(self.known.folder, self.faces, self.faces)
 
 
 def hailo() -> Objects | None:
@@ -87,6 +115,20 @@ def hailo() -> Objects | None:
         return None
     _LOGGER.info("people and objects are found by Hailo")
     return objects
+
+
+def describer(faces: Faces, objects: Objects | None, model: Path | None) -> tuple[Objects | None, Faces | ArcFace]:
+    """What describes faces: ArcFace on the chip if it is wanted and works, otherwise SFace."""
+    if objects and model:
+        try:
+            arcface = ArcFace(model, objects, faces)
+            _LOGGER.info("faces are compared by ArcFace R50 on Hailo")
+            return objects, arcface
+        except HailoError as error:
+            _LOGGER.error("ArcFace does not work on Hailo: %s", error)
+            objects = hailo()  # the error has freed the chip
+    _LOGGER.info("faces are compared by SFace on the CPU")
+    return objects, faces
 
 
 def save(path: Path, image: np.ndarray, quality: int) -> None:
@@ -103,6 +145,11 @@ def watched() -> bool:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("people", help="folder with the pictures of the known people")
+    parser.add_argument("--no-hailo", action="store_true")
+    parser.add_argument("--arcface", help="the model of ArcFace")
+    arguments = parser.parse_args()
     # the libraries print to the standard output too: send that to the log
     output = os.fdopen(os.dup(1), "w")
     os.dup2(2, 1)
@@ -114,7 +161,10 @@ def main() -> None:
     dma_heap.heapNames.insert(0, "/dev/dma_heap/system")
 
     cv2.setNumThreads(2)
-    watcher = Watcher(Faces(), None if "--no-hailo" in sys.argv else hailo())
+    faces = Faces()
+    model = Path(arguments.arcface) if arguments.arcface else None
+    objects, describes = describer(faces, None if arguments.no_hailo else hailo(), model)
+    watcher = Watcher(faces, Known(Path(arguments.people), faces, describes), objects)
 
     def look(image: np.ndarray, now: float) -> None:
         print(json.dumps(watcher.look(image, now)), file=output, flush=True)

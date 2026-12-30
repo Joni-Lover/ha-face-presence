@@ -21,9 +21,13 @@ CAMERA = f"{BASE}/camera"
 HAILO = f"{BASE}/hailo"
 SOMEONE = f"{BASE}/someone"
 PERSON = f"{BASE}/person"
+PEOPLE = f"{BASE}/people"
 RECOGNITION = f"{BASE}/recognition"
 SET_RECOGNITION = f"{RECOGNITION}/set"
+SNAPSHOT = f"{BASE}/snapshot"
+TAKE_SNAPSHOT = f"{SNAPSHOT}/take"
 DISCOVERY = f"homeassistant/device/{BASE}/config"
+MAX_STATE = 255  # characters Home Assistant accepts
 RETRY = 60  # seconds; the broker can be installed after this app
 
 _APP = [{"topic": STATUS}]
@@ -50,6 +54,15 @@ DEVICE = {
             "availability": _APP_AND_CAMERA,
             "availability_mode": "all",
         },
+        "people": {
+            "platform": "sensor",
+            "unique_id": f"{BASE}_people",
+            "name": "People",
+            "icon": "mdi:account-group",
+            "state_topic": PEOPLE,
+            "availability": _APP_AND_CAMERA,
+            "availability_mode": "all",
+        },
         "recognition": {
             "platform": "switch",
             "unique_id": f"{BASE}_recognition",
@@ -71,8 +84,8 @@ def object_topic(name: str) -> str:
     return f"{BASE}/object/{key(name)}"
 
 
-def device(objects: Iterable[str]) -> dict:
-    """The device with a sensor for each of the chosen objects."""
+def device(objects: Iterable[str], snapshots: bool = False) -> dict:
+    """The device with a sensor for each of the chosen objects, and with snapshots when they are allowed."""
     # all but the person; Home Assistant removes a component of which only the platform is left
     components = {f"object_{key(name)}": {"platform": "binary_sensor"} for name in NAMES[1:]}
     for name in objects:
@@ -82,6 +95,24 @@ def device(objects: Iterable[str]) -> dict:
             "icon": "mdi:shape",
             "state_topic": object_topic(name),
             "availability": [*_APP_AND_CAMERA, {"topic": HAILO}],
+            "availability_mode": "all",
+        }
+    components |= {"snapshot": {"platform": "image"}, "take_snapshot": {"platform": "button"}}
+    if snapshots:
+        components["snapshot"] |= {
+            "unique_id": f"{BASE}_snapshot",
+            "name": "Snapshot",
+            "content_type": "image/jpeg",
+            "image_topic": SNAPSHOT,
+            "availability": _APP_AND_CAMERA,
+            "availability_mode": "all",
+        }
+        components["take_snapshot"] |= {
+            "unique_id": f"{BASE}_take_snapshot",
+            "name": "Take snapshot",
+            "icon": "mdi:camera",
+            "command_topic": TAKE_SNAPSHOT,
+            "availability": _APP_AND_CAMERA,
             "availability_mode": "all",
         }
     return DEVICE | {"components": DEVICE["components"] | components}
@@ -127,9 +158,15 @@ def broker() -> dict | None:
 
 
 class Entities:
-    def __init__(self, switched: Callable[[bool], None], objects: Iterable[str] = ()) -> None:
+    def __init__(
+        self,
+        switched: Callable[[bool], None],
+        objects: Iterable[str] = (),
+        snapshot: Callable[[], bytes | None] | None = None,
+    ) -> None:
         self.switched = switched
-        self.device = device(objects)
+        self.snapshot = snapshot  # None: snapshots are not allowed
+        self.device = device(objects, snapshot is not None)
         self.connected = False
         self.states: dict[str, str] = {}
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=BASE)
@@ -166,6 +203,8 @@ class Entities:
             return
         _LOGGER.info("connected to the MQTT broker")
         client.subscribe(SET_RECOGNITION, qos=1)
+        if self.snapshot:
+            client.subscribe(TAKE_SNAPSHOT, qos=1)
         client.publish(DISCOVERY, json.dumps(self.device), qos=1, retain=True)
         self.connected = True
         for topic, payload in list(self.states.items()):
@@ -176,5 +215,9 @@ class Entities:
         self.connected = False
 
     def _on_message(self, client: mqtt.Client, userdata, message: mqtt.MQTTMessage) -> None:
-        if message.payload in (b"ON", b"OFF"):
+        if message.topic == TAKE_SNAPSHOT:
+            if self.snapshot and (picture := self.snapshot()):
+                client.publish(SNAPSHOT, picture, qos=1)  # not retained: the broker must not keep it
+                _LOGGER.info("a snapshot was sent to Home Assistant")
+        elif message.payload in (b"ON", b"OFF"):
             self.switched(message.payload == b"ON")

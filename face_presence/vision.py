@@ -8,10 +8,12 @@ import numpy as np
 MODELS = Path(__file__).parent / "models"
 SEARCH_SIZE = 640  # the longer side of the picture the search runs on
 MIN_FACE = 60  # pixels; smaller faces are recognized badly
-SAME_PERSON = 0.363  # cosine similarity recommended for SFace
 
 
 class Faces:
+    same_person = 0.363  # cosine similarity recommended for SFace
+    same_flawed_person = None  # small and turned faces are not worth the 0.2 seconds each takes on the CPU
+
     def __init__(self, models: Path = MODELS) -> None:
         self.detector = cv2.FaceDetectorYN.create(str(models / "yunet.onnx"), "", (SEARCH_SIZE, SEARCH_SIZE), 0.8)
         self.recognizer = cv2.FaceRecognizerSF.create(str(models / "sface.onnx"), "")
@@ -28,9 +30,13 @@ class Faces:
         faces[:, :14] /= scale
         return sorted(faces, key=lambda face: -face[2] * face[3])
 
+    def align(self, image: np.ndarray, face: np.ndarray) -> np.ndarray:
+        """The face upright, 112x112, as SFace and ArcFace want it."""
+        return self.recognizer.alignCrop(image, face)
+
     def describe(self, image: np.ndarray, face: np.ndarray) -> np.ndarray:
         """A vector; the product of two is their similarity."""
-        vector = self.recognizer.feature(self.recognizer.alignCrop(image, face)).flatten()
+        vector = self.recognizer.feature(self.align(image, face)).flatten()
         return vector / np.linalg.norm(vector)
 
 

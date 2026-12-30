@@ -1,13 +1,25 @@
 """Turns what the camera sees into "is someone there" and "who is it"."""
 
+import math
 from collections import Counter, deque
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 
 NOBODY = "nobody"
 STRANGER = "stranger"
+SOMEONE = "someone"  # a person whose face has not been compared
 
 MOVING_FRAMES = 3  # a change of light lasts one or two
 VOTES = 5
 VOTES_FOR_A_NAME = 3  # a stranger needs all the votes
+SURE = 0.7  # score of a new person: people at a desk got 0.88 and more, a thing in an empty room about 0.5
+SAME_PLACE = 0.3  # overlap of the same person in two pictures
+STEP = 0.5  # seconds in which somebody who walks can be followed without that overlap
+SIMILAR = 2.5  # times larger or smaller such a box may be
+GONE = 5  # seconds: somebody far away or behind another person is not found in every picture
+NEARER = 1.5  # times larger, to become the person the entity "Person" is about
+
+Box = Sequence[float]  # left, top, right, bottom
 
 
 class Presence:
@@ -17,24 +29,175 @@ class Presence:
 
     def leave(self) -> None:
         self.someone = False
-        self.person = NOBODY
         self.moving_frames = 0
         self.last_sign = 0.0
-        self.votes: deque[str] = deque(maxlen=VOTES)
 
-    def observe(self, now: float, moving: bool, face: bool, identity: str | None) -> None:
-        """One picture. `identity` is a name, STRANGER, or None when the face cannot be compared."""
+    def observe(self, now: float, moving: bool, face: bool = False) -> None:
+        """One picture."""
         self.moving_frames = self.moving_frames + 1 if moving else 0
         if face or self.moving_frames >= MOVING_FRAMES or (moving and self.someone):
             self.someone = True
             self.last_sign = now
-        if identity:
-            self.votes.append(identity)
-            winner, count = Counter(self.votes).most_common(1)[0]
-            if count >= (VOTES if winner == STRANGER else VOTES_FOR_A_NAME):
-                self.person = winner
         self.tick(now)
 
     def tick(self, now: float) -> None:
         if self.someone and now - self.last_sign > self.away_delay:
             self.leave()
+
+
+@dataclass(eq=False)
+class Figure:
+    """One person, followed from picture to picture."""
+
+    box: Box
+    seen: float  # when it was last in the picture
+    pictures: int = 1
+    name: str | None = None  # also STRANGER
+    votes: deque[str] = field(default_factory=lambda: deque(maxlen=VOTES))
+
+
+class Everyone:
+    """All people in the picture. A name belongs to a figure and leaves the picture with it."""
+
+    def __init__(self, away_delay: float) -> None:
+        self.away_delay = away_delay
+        self.leave()
+
+    def leave(self) -> None:
+        self.figures: list[Figure] = []
+        self.nearest: Figure | None = None
+        self.by_faces = False
+
+    def observe(self, now: float, people: list[Box] | None, faces: list[tuple[str | None, Box]]) -> None:
+        """One picture. `people` are boxes with a score, None without a network that finds people.
+
+        `faces` are a name, STRANGER or None (cannot be compared) and the box of each face.
+        """
+        self.by_faces = people is None
+        if self.by_faces:
+            # the space around a face stands for the person
+            figures = self._follow(now, [(*around(box), 1.0) for _, box in faces])
+        else:
+            self._follow(now, single(people))
+            figures = [self._whose(now, box) for _, box in faces]
+        for (identity, _), figure in zip(faces, figures, strict=True):
+            if identity and figure:
+                self._vote(figure, identity)
+        self.tick(now)
+
+    def tick(self, now: float) -> None:
+        # without the network somebody who turns the face away is still there
+        self.figures = [
+            figure
+            for figure in self.figures
+            if now - figure.seen <= (self.away_delay if self.by_faces and figure.name else GONE)
+        ]
+        named = [figure for figure in self.figures if figure.name and figure.name != STRANGER]
+        largest = max(named, key=lambda figure: area(figure.box), default=None)
+        if self.nearest not in named or area(largest.box) > NEARER * area(self.nearest.box):
+            self.nearest = largest
+
+    def _follow(self, now: float, people: list[Box]) -> list[Figure | None]:
+        """Find the figure for each box, or start a new one."""
+        found: list[Figure | None] = [None] * len(people)
+        pairs = [
+            (overlap(figure.box, box), index, figure)
+            for index, box in enumerate(people)
+            for figure in self.figures
+            if overlap(figure.box, box) >= SAME_PLACE or (now - figure.seen <= STEP and walked(figure.box, box))
+        ]
+        for _, index, figure in sorted(pairs, key=lambda pair: -pair[0]):
+            if found[index] is None and figure not in found:
+                found[index] = figure
+                figure.box, figure.seen = people[index][:4], now
+                figure.pictures += 1
+        for index, (*box, score) in enumerate(people):
+            if found[index] is None and score >= SURE:
+                found[index] = Figure(box, now)
+                self.figures.append(found[index])
+                # most likely somebody without a name who has just been lost, not one person more
+                lost = [figure for figure in self.figures if figure.seen < now and figure.name in (None, STRANGER)]
+                if lost:
+                    figure = min(lost, key=lambda figure: apart(figure.box, box))
+                    self.figures.remove(figure)
+                    found[index].pictures += figure.pictures
+        return found
+
+    def _whose(self, now: float, face: Box) -> Figure | None:
+        """The smallest figure the face is in: a person behind can be within the box of another."""
+        around_it = [
+            figure for figure in self.figures if figure.seen == now and common(figure.box, face) >= 0.8 * area(face)
+        ]
+        return min(around_it, key=lambda figure: area(figure.box), default=None)
+
+    def _vote(self, figure: Figure, identity: str) -> None:
+        figure.votes.append(identity)
+        winner, count = Counter(figure.votes).most_common(1)[0]
+        if count < (VOTES if winner == STRANGER else VOTES_FOR_A_NAME) or winner == figure.name:
+            return
+        for other in self.figures:
+            if other.name == winner != STRANGER:  # nobody is there twice
+                other.name = None
+                other.votes.clear()
+        figure.name = winner
+
+    def here(self) -> list[str]:
+        """The names in the order of coming, then STRANGER and SOMEONE as often as there are such people."""
+        names = [figure.name or SOMEONE for figure in self.figures if figure.name or figure.pictures >= MOVING_FRAMES]
+        return sorted(names, key=lambda name: (name == SOMEONE, name in (STRANGER, SOMEONE)))
+
+    def person(self) -> str:
+        """The nearest known person."""
+        if self.nearest:
+            return self.nearest.name
+        return STRANGER if any(figure.name for figure in self.figures) else NOBODY
+
+
+def area(box: Box) -> float:
+    return (box[2] - box[0]) * (box[3] - box[1])
+
+
+def common(one: Box, other: Box) -> float:
+    """The area that both cover."""
+    width = min(one[2], other[2]) - max(one[0], other[0])
+    height = min(one[3], other[3]) - max(one[1], other[1])
+    return max(0.0, width) * max(0.0, height)
+
+
+def overlap(one: Box, other: Box) -> float:
+    """From 0, apart, to 1, the same box."""
+    both = common(one, other)
+    return both / max(area(one) + area(other) - both, 1e-9)
+
+
+def apart(one: Box, other: Box) -> float:
+    """The distance between the middles."""
+    return math.dist((one[0] + one[2], one[1] + one[3]), (other[0] + other[2], other[1] + other[3])) / 2
+
+
+def walked(before: Box, after: Box) -> bool:
+    """The same person can have come from one box to the other in a moment."""
+    similar = 1 / SIMILAR <= area(after) / max(area(before), 1e-9) <= SIMILAR
+    x, y = (after[0] + after[2]) / 2, (after[1] + after[3]) / 2
+    step = (before[2] - before[0]) / 2  # a person far away moves by more than half of the box in 0.2 seconds
+    return similar and before[0] - step <= x <= before[2] + step and before[1] <= y <= before[3]
+
+
+def single(people: list[Box]) -> list[Box]:
+    """Without second boxes for the same person, such as the head and shoulders within the whole figure.
+
+    A much smaller box within a large one is somebody behind.
+    """
+    kept: list[Box] = []
+    for box in sorted(people, key=lambda box: -box[4]):
+        if not any(
+            overlap(box, other) >= SAME_PLACE and common(box, other) >= 0.9 * min(area(box), area(other))
+            for other in kept
+        ):
+            kept.append(box)
+    return kept
+
+
+def around(face: Box) -> Box:
+    width, height = face[2] - face[0], face[3] - face[1]
+    return face[0] - width, face[1] - height, face[2] + width, face[3] + height

@@ -11,7 +11,7 @@ main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:clamp(16
 h1{font-size:clamp(28px,4vw,44px);line-height:1.1;margin:0;overflow-wrap:anywhere}
 h2{font-size:20px;margin:0 0 12px}
 p{margin:0}
-.view{position:relative;aspect-ratio:16/9;background:#0a0d0c;border-radius:12px;overflow:hidden;display:grid;place-items:center;color:#c9d2cf;text-align:center}
+.view{position:relative;aspect-ratio:4/3;background:#0a0d0c;border-radius:12px;overflow:hidden;display:grid;place-items:center;color:#c9d2cf;text-align:center}
 .view canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .view p{padding:16px}
 .now{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-top:16px}
@@ -35,7 +35,7 @@ li div{flex:1;overflow-wrap:anywhere}
 </style>
 <main>
   <div>
-    <div class="view"><p id="empty"></p><canvas id="frame" width="960" height="540" hidden></canvas></div>
+    <div class="view"><p id="empty"></p><canvas id="frame" width="960" height="720" hidden></canvas></div>
     <div class="now">
       <div aria-live="polite"><h1 id="who">…</h1><p id="detail" class="soft"></p><p id="seen" class="soft"></p></div>
       <button id="recognition"></button>
@@ -140,8 +140,8 @@ async function video(on) {
 }
 
 function draw() {
-  const { recognition, camera, someone, person, face, similarity, objects, people } = state;
-  $("who").textContent = !recognition ? t.off : !someone ? t.nobody : person === "nobody" ? t.someone : person === "stranger" ? t.stranger : person;
+  const { recognition, camera, someone, here, face, similarity, objects, people } = state;
+  $("who").textContent = !recognition ? t.off : !someone ? t.nobody : here.map((name) => ({ someone: t.someone, stranger: t.stranger })[name] || name).join(", ");
   $("detail").textContent = !recognition || !camera ? "" : (t[face] || t.noFace) + (similarity === null ? "" : ` · ${t.similar} ${Math.max(0, similarity).toFixed(2)}`);
   $("seen").textContent = !recognition || !camera ? "" : objects ? `${t.hailo}: ${objects.join(", ") || t.nothing}` : t.noHailo;
   $("recognition").textContent = recognition ? t.turnOff : t.turnOn;

@@ -2,6 +2,7 @@
 
 import base64
 import ctypes
+import hashlib
 import http.client
 import json
 import os
@@ -18,12 +19,13 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "face_presence"))
+import arcface  # noqa: E402
 import camera  # noqa: E402
 import entities  # noqa: E402
 import objects  # noqa: E402
 import server  # noqa: E402
-from people import People  # noqa: E402
-from presence import NOBODY, STRANGER, Presence  # noqa: E402
+from people import Known, People  # noqa: E402
+from presence import NOBODY, SOMEONE, STRANGER, Everyone, Presence  # noqa: E402
 from vision import flaw  # noqa: E402
 
 
@@ -33,8 +35,14 @@ def face(size: float = 200, nose: float = 0.5, x: float = 100) -> np.ndarray:
     return np.array([x, 50, size, size, *eyes, x + (0.3 + 0.4 * nose) * size, 150, 0, 0, 0, 0, 0.9], np.float32)
 
 
+FACE = [0.078, 0.039, 0.234, 0.195]  # its box as a part of a picture 1280 pixels wide
+
+
 class FakeFaces:
     """The colour of the picture decides whose face it is."""
+
+    same_person = 0.363
+    same_flawed_person = None
 
     def __init__(self, *args) -> None:
         self.found = [face()]
@@ -43,6 +51,9 @@ class FakeFaces:
     def find(self, image: np.ndarray) -> list[np.ndarray]:
         self.searches += 1
         return self.found
+
+    def align(self, image: np.ndarray, face: np.ndarray) -> np.ndarray:
+        return cv2.resize(image, (112, 112))
 
     def describe(self, image: np.ndarray, face: np.ndarray) -> np.ndarray:
         vector = image.reshape(-1, 3).mean(axis=0) + 0.001
@@ -73,16 +84,36 @@ class FakeHailo:
 
     def __init__(self, status: int = 0, **scores: float) -> None:
         self.status = status
+        self.describe_status = 0
         self.scores = scores
+        self.people = 1  # boxes for people
         self.detect_error = mock.Mock(return_value=b"HAILO_ERROR")
         self.detect_close = mock.Mock()
 
     def detect_open(self, path: bytes) -> int:
         return self.status
 
-    def detect(self, image, size, scores, count) -> int:
+    def describe_open(self, path: bytes) -> int:
+        self.model = path
+        return self.describe_status
+
+    def describe(self, image, size, vector, vector_size) -> int:
+        if size.value != 112 * 112 * 3 or vector_size.value != 512 * 4:
+            return 2
+        for index in range(3):  # the colour of the first pixel
+            colour = ctypes.cast(image, ctypes.POINTER(ctypes.c_uint8))[index]
+            ctypes.cast(vector, ctypes.POINTER(ctypes.c_float))[index] = 20.0 * colour
+        return self.describe_status
+
+    def detect(self, image, size, scores, count, people, number, enough) -> int:
         if size.value != 640 * 640 * 3 or count.value != 80:
             return 2
+        number = ctypes.cast(number, ctypes.POINTER(ctypes.c_uint32))
+        score = self.scores.get("person", 0)
+        number[0] = min(number[0], self.people) if score >= enough.value else 0
+        for index in range(number[0]):
+            for place, value in enumerate((0.1, 0.2, 0.5, 0.4, score)):  # top, left, bottom, right
+                ctypes.cast(people, ctypes.POINTER(ctypes.c_float))[5 * index + place] = value
         for name, score in self.scores.items():
             ctypes.cast(scores, ctypes.POINTER(ctypes.c_float))[objects.NAMES.index(name)] = score
         return self.status
@@ -99,48 +130,151 @@ class PresenceTest(unittest.TestCase):
     def setUp(self) -> None:
         self.presence = Presence(away_delay=30)
 
-    def see(self, now: float, moving=False, face=False, identity=None, times=1) -> tuple[bool, str]:
+    def see(self, now: float, moving=False, face=False, times=1) -> bool:
         for _ in range(times):
-            self.presence.observe(now, moving, face, identity)
-        return self.presence.someone, self.presence.person
-
-    def test_a_name_needs_three_matches(self) -> None:
-        self.assertEqual(self.see(1, face=True, identity="Ann", times=2), (True, NOBODY))
-        self.assertEqual(self.see(2, face=True, identity="Ann"), (True, "Ann"))
-
-    def test_single_mistakes_do_not_change_the_name(self) -> None:
-        self.see(1, face=True, identity="Ann", times=5)
-        self.assertEqual(self.see(2, face=True, identity="Bob", times=2), (True, "Ann"))
-        self.assertEqual(self.see(3, face=True, identity="Bob"), (True, "Bob"))
-
-    def test_a_stranger_needs_all_votes(self) -> None:
-        self.assertEqual(self.see(1, face=True, identity=STRANGER, times=4), (True, NOBODY))
-        self.assertEqual(self.see(1, face=True, identity=STRANGER), (True, STRANGER))
+            self.presence.observe(now, moving, face)
+        return self.presence.someone
 
     def test_a_change_of_light_is_nobody(self) -> None:
         self.see(1, moving=True, times=2)
-        self.assertEqual(self.see(1), (False, NOBODY))
+        self.assertFalse(self.see(1))
 
     def test_movement_is_someone(self) -> None:
-        self.assertEqual(self.see(1, moving=True, times=3), (True, NOBODY))
+        self.assertTrue(self.see(1, moving=True, times=3))
 
-    def test_the_name_stays_while_there_is_movement(self) -> None:
-        self.see(1, face=True, identity="Ann", times=3)
-        self.assertEqual(self.see(25, moving=True), (True, "Ann"))
-        self.assertEqual(self.see(54), (True, "Ann"))
-        self.assertEqual(self.see(56), (False, NOBODY))
+    def test_somebody_stays_until_the_delay_is_over(self) -> None:
+        self.see(1, face=True)
+        self.assertEqual([self.see(25, moving=True), self.see(54), self.see(56)], [True, True, False])
 
     def test_nobody_after_the_delay_without_pictures(self) -> None:
-        self.see(1, face=True, identity="Ann", times=3)
+        self.see(1, face=True)
         self.presence.tick(32)
-        self.assertEqual(self.see(32, face=True, identity="Ann"), (True, NOBODY))
+        self.assertFalse(self.presence.someone)
 
 
-class WatcherTest(unittest.TestCase):
+DESK = [0.3, 0.05, 0.7, 0.56]  # a person at the desk
+SOFA = [0.1, 0.35, 0.2, 0.5]  # and one far behind
+DOOR = [0.8, 0.3, 0.9, 0.55]
+
+
+def head(person: list[float]) -> list[float]:
+    """The box of the face of a person."""
+    left, top, right, bottom = person
+    width, height = right - left, bottom - top
+    return [left + 0.4 * width, top + 0.05 * height, left + 0.6 * width, top + 0.35 * height]
+
+
+class EveryoneTest(unittest.TestCase):
     def setUp(self) -> None:
+        self.everyone = Everyone(away_delay=30)
+        self.now = 0.0
+
+    def see(self, *people: tuple, times: int = 5, score: float = 0.9) -> tuple[str, list[str]]:
+        """Each of `people` is a box and, when there is a face, a name, STRANGER or None."""
+        boxes = [[*box, score] for box, *_ in people]
+        faces = [(name[0], head(box)) for box, *name in people if name]
+        for _ in range(times):
+            self.now += 0.2
+            self.everyone.observe(self.now, boxes, faces)
+        return self.everyone.person(), self.everyone.here()
+
+    def test_the_name_leaves_with_the_person(self) -> None:
+        self.assertEqual(self.see((DESK, "Ann"), (SOFA, None)), ("Ann", ["Ann", SOMEONE]))
+        self.assertEqual(self.see((SOFA, None), times=30), (NOBODY, [SOMEONE]))
+
+    def test_the_name_does_not_pass_to_somebody_who_comes(self) -> None:
+        self.see((DESK, "Ann"))
+        self.assertEqual(self.see((SOFA,), (DOOR, None), times=30), (NOBODY, [SOMEONE, SOMEONE]))
+
+    def test_a_name_needs_three_matches(self) -> None:
+        self.assertEqual(self.see((DESK, "Ann"), times=2), (NOBODY, []))
+        self.assertEqual(self.see((DESK, "Ann"), times=1), ("Ann", ["Ann"]))
+
+    def test_single_mistakes_do_not_change_the_name(self) -> None:
+        self.see((DESK, "Ann"))
+        self.assertEqual(self.see((DESK, "Bob"), times=2)[1], ["Ann"])
+        self.assertEqual(self.see((DESK, STRANGER), times=2)[1], ["Ann"])
+        self.assertEqual(self.see((DESK, STRANGER), times=3), (STRANGER, [STRANGER]))
+        self.assertEqual(self.see((DESK, "Bob"), times=3), ("Bob", ["Bob"]))
+
+    def test_who_turns_away_keeps_the_name(self) -> None:
+        self.see((DESK, "Ann"), (SOFA, "Bob"))
+        self.assertEqual(self.see((DESK,), (SOFA, None), times=300), ("Ann", ["Ann", "Bob"]))
+
+    def test_who_moves_keeps_the_name(self) -> None:
+        self.see((DESK, "Ann"))
+        for step in range(1, 20):
+            box = [DESK[0] - 0.02 * step, DESK[1], DESK[2] - 0.02 * step, DESK[3]]
+            self.assertEqual(self.see((box,), (SOFA,), times=1)[0], "Ann")
+
+    def test_somebody_who_is_hidden_for_a_moment_keeps_the_name(self) -> None:
+        self.see((DESK,), (SOFA, "Bob"))
+        self.assertEqual(self.see((DESK,), times=20)[1], ["Bob", SOMEONE])
+        self.assertEqual(self.see((DESK,), (SOFA,))[1], ["Bob", SOMEONE])
+
+    def test_an_uncertain_box_continues_a_person_but_does_not_start_one(self) -> None:
+        self.assertEqual(self.see((SOFA,), score=0.6)[1], [])
+        self.see((SOFA,), score=0.75)
+        self.assertEqual(self.see((SOFA,), score=0.55, times=100)[1], [SOMEONE])
+
+    def test_a_face_belongs_to_the_smallest_person_around_it(self) -> None:
+        behind = [0.6, 0.06, 0.69, 0.3]
+        self.assertEqual(self.see((DESK, "Ann"), (behind, "Bob"))[1], ["Ann", "Bob"])
+        self.assertEqual(self.see((DESK,), times=30)[1], ["Ann"])
+
+    def test_a_box_for_the_head_is_not_another_person(self) -> None:
+        shoulders = [0.31, 0.05, 0.68, 0.3]
+        self.assertEqual(self.see((shoulders,), (DESK, "Ann"))[1], ["Ann"])
+        # now one, now the other
+        for _ in range(5):
+            self.see((shoulders,), times=1)
+            self.assertEqual(self.see((DESK,), times=1)[1], ["Ann"])
+
+    def test_who_walks_fast_is_not_two_people(self) -> None:
+        # two pictures in a row from a real room
+        self.see(([0.33, 0.35, 0.45, 0.5], "Bob"))
+        self.assertEqual(self.see(([0.41, 0.34, 0.48, 0.54],))[1], ["Bob"])
+        self.see(([0.39, 0.35, 0.47, 0.5], "Bob"))
+        self.assertEqual(self.see(([0.42, 0.36, 0.54, 0.54],))[1], ["Bob"])
+        # much larger: somebody else has come to the desk
+        self.assertEqual(self.see((DESK,))[1], ["Bob", SOMEONE])
+
+    def test_who_is_lost_and_found_again_is_one_person(self) -> None:
+        self.see((DESK, "Ann"), (SOFA,))
+        for _ in range(5):
+            self.assertEqual(self.see((DESK,), (DOOR,), times=1)[1], ["Ann", SOMEONE])
+        # but a name stays with its place, and somebody else is one more
+        self.assertEqual(self.see((SOFA,), (DOOR,))[1], ["Ann", SOMEONE, SOMEONE])
+
+    def test_nobody_is_two_people(self) -> None:
+        self.assertEqual(self.see((DESK, "Ann"), (SOFA, "Ann"))[1], ["Ann", SOMEONE])
+
+    def test_the_person_is_the_nearest_known_one(self) -> None:
+        self.assertEqual(self.see((SOFA, "Bob"), (DOOR, STRANGER)), ("Bob", ["Bob", STRANGER]))
+        self.assertEqual(self.see((SOFA,), (DESK, "Ann"))[0], "Ann")
+        # not from picture to picture between two of about the same size
+        larger = [0.29, 0.05, 0.71, 0.56]
+        beside = [0.72, 0.05, 1.0, 0.56]
+        self.assertEqual(self.see((larger,), (beside, "Cid"))[0], "Ann")
+
+    def test_without_a_network_the_faces_are_followed(self) -> None:
+        def see(*faces: tuple[str | None, list[float]], seconds: int) -> list[str]:
+            for _ in range(2 * seconds):
+                self.now += 0.5
+                self.everyone.observe(self.now, None, list(faces))
+            return self.everyone.here()
+
+        self.assertEqual(see(("Ann", head(DESK)), (None, head(SOFA)), seconds=3), ["Ann", SOMEONE])
+        self.assertEqual(see(seconds=20), ["Ann"])
+        self.assertEqual(see(seconds=15), [])
+
+
+class WatcherTest(Folder):
+    def setUp(self) -> None:
+        super().setUp()
         self.faces = FakeFaces()
         self.faces.found = []
-        self.watcher = camera.Watcher(self.faces)
+        self.watcher = camera.Watcher(self.faces, Known(self.folder, self.faces, self.faces))
         self.room = np.full((720, 1280, 3), 90, np.uint8)
         self.person = self.room.copy()
         self.person[200:600, 400:700] = 200
@@ -159,10 +293,17 @@ class WatcherTest(unittest.TestCase):
         self.look(self.room, 20)
         self.faces.found = [face()]
         seen = self.look(self.person, 21)
-        self.assertEqual((seen["moving"], seen["face"], len(seen["vector"])), (True, "good", 3))
+        self.assertEqual((seen["moving"], seen["face"], seen["faces"]), (True, "good", [[STRANGER, 0.0, FACE]]))
         self.assertEqual(self.look(self.person, 21.2), {"moving": False})
         self.assertEqual(self.look(self.person, 30)["face"], "good")
         self.assertEqual(self.look(self.person, 39)["face"], "good")
+
+    def test_the_page_shows_the_video_in_its_own_shape(self) -> None:
+        page = Path(camera.__file__).with_name("page.html").read_text("utf-8")
+        width, height = camera.VIDEO_SIZE
+        self.assertIn(f'<canvas id="frame" width="{width}" height="{height}"', page)
+        self.assertIn("aspect-ratio:4/3", page)
+        self.assertEqual((width * 3, camera.SIZE[0] * 3), (height * 4, camera.SIZE[1] * 4))
 
     def test_light_is_not_movement(self) -> None:
         self.look(self.room, 0)
@@ -170,22 +311,24 @@ class WatcherTest(unittest.TestCase):
 
     def test_a_turned_face_is_not_described(self) -> None:
         self.faces.found = [face(nose=1)]
-        self.assertEqual(self.look(self.room, 0), {"moving": True, "face": "turned"})
+        self.assertEqual(self.look(self.room, 0), {"moving": True, "face": "turned", "faces": [[None, None, FACE]]})
 
     def test_flaws(self) -> None:
         self.assertEqual([flaw(face()), flaw(face(size=40)), flaw(face(nose=0.05))], [None, "small", "turned"])
 
 
-class HailoTest(unittest.TestCase):
+class HailoTest(Folder):
     def setUp(self) -> None:
+        super().setUp()
         self.faces = FakeFaces()
         self.faces.found = []
         self.chip = FakeHailo(cat=0.6, person=0.9, dog=0.4)
-        self.watcher = camera.Watcher(self.faces, objects.Objects(self.chip))
+        known = Known(self.folder, self.faces, self.faces)
+        self.watcher = camera.Watcher(self.faces, known, objects.Objects(self.chip))
         self.room = np.full((720, 1280, 3), 90, np.uint8)
 
     def test_what_is_certain_enough(self) -> None:
-        self.assertEqual(self.watcher.objects.find(self.room), ["person", "cat"])
+        self.assertEqual(self.watcher.objects.find(self.room), (["person", "cat"], [[0.2, 0.1, 0.4, 0.5, 0.9]]))
 
     def test_a_person_who_sits_still_is_searched_for_a_face(self) -> None:
         for now in (0, 20, 40):
@@ -194,7 +337,7 @@ class HailoTest(unittest.TestCase):
 
     def test_movement_without_a_person_is_not_searched(self) -> None:
         self.chip.scores["person"] = 0.1
-        self.assertEqual(self.watcher.look(self.room, 0), {"moving": True, "objects": ["cat"]})
+        self.assertEqual(self.watcher.look(self.room, 0), {"moving": True, "objects": ["cat"], "people": []})
 
     def test_movement_is_enough_when_the_chip_fails(self) -> None:
         self.chip.status = 8
@@ -203,6 +346,60 @@ class HailoTest(unittest.TestCase):
         self.assertEqual(seen, {"moving": True, "face": None})
         self.assertEqual(self.watcher.look(self.room, 20), {"moving": False})
         self.chip.detect_close.assert_called_once()
+
+    def test_every_face_is_compared(self) -> None:
+        self.chip.people = 3
+        self.faces.found = [face(), face(nose=1), face(size=40)]
+        seen = self.watcher.look(self.room, 0)
+        self.assertEqual((len(seen["people"]), seen["face"]), (3, "good"))
+        self.assertEqual([name for name, _, _ in seen["faces"]], [STRANGER, None, None])
+
+    def test_a_thing_that_looks_a_little_like_a_person(self) -> None:
+        self.chip.scores = {"person": 0.65, "chair": 0.6}
+        self.assertEqual(self.watcher.look(self.room, 0)["objects"], ["chair"])
+        self.chip.scores["person"] = 0.75
+        self.assertEqual(self.watcher.look(self.room, 1)["objects"], ["person", "chair"])
+
+    def test_faces_are_compared_on_the_chip(self) -> None:
+        self.faces.found = [face()]
+        People(self.folder, self.faces).add("Ann", BLUE)
+        _, arc = camera.describer(self.faces, self.watcher.objects, Path("model"))
+        self.assertEqual((type(arc), self.chip.model), (arcface.ArcFace, b"model"))
+        self.watcher.known = Known(self.folder, self.faces, arc)
+        self.assertEqual(self.watcher.look(BLUE, 0)["faces"][0][:2], ("Ann", 1.0))
+        self.assertEqual(self.watcher.look(RED, 1)["faces"][0][:2], (STRANGER, 0.0))
+        self.assertEqual(self.watcher.known.vectors.popitem()[1][1].shape, (512,))
+        # the same people are known without the chip
+        self.chip.describe_status = 8
+        with self.assertLogs("face_presence.camera", "ERROR"):
+            seen = self.watcher.look(BLUE, 2)
+        self.assertEqual((seen["faces"][0][:2], self.watcher.objects), (("Ann", 1.0), None))
+        self.chip.detect_close.assert_called_once()
+
+    def test_a_small_or_turned_face_can_be_known_but_not_a_stranger(self) -> None:
+        self.faces.found = [face()]
+        People(self.folder, self.faces).add("Ann", BLUE)
+        _, arc = camera.describer(self.faces, self.watcher.objects, Path("model"))
+        self.watcher.known = Known(self.folder, self.faces, arc)
+        self.watcher.known.update()
+        self.faces.found = [face(size=40), face(nose=1)]
+        self.assertEqual([name for name, _, _ in self.watcher.look(BLUE, 0)["faces"]], ["Ann", "Ann"])
+        self.assertEqual([name for name, _, _ in self.watcher.look(RED, 1)["faces"]], [None, None])
+        # like Ann, but not enough for such a face
+        with mock.patch.object(arc, "same_flawed_person", 1.1):
+            self.assertEqual([name for name, _, _ in self.watcher.look(BLUE, 2)["faces"]], [None, None])
+
+    def test_people_are_found_by_the_chip_when_arcface_does_not_start(self) -> None:
+        self.chip.describe_status = 8
+        again = objects.Objects(FakeHailo())
+        with mock.patch("camera.hailo", return_value=again), self.assertLogs("face_presence.camera", "ERROR"):
+            found = camera.describer(self.faces, self.watcher.objects, Path("model"))
+        self.assertEqual(found, (again, self.faces))
+        self.chip.detect_close.assert_called_once()
+
+    def test_the_channels_for_arcface_are_red_green_blue(self) -> None:
+        arc = arcface.ArcFace(Path("model"), self.watcher.objects, self.faces)
+        self.assertEqual(int(arc.describe(BLUE, None).argmax()), 2)
 
     def test_no_chip(self) -> None:
         chip = FakeHailo(status=61)
@@ -228,10 +425,12 @@ class PeopleTest(Folder):
         self.people = People(self.folder, self.faces)
 
     def names(self, people: People) -> list[tuple[str, int]]:
-        return [(person.name, len(person.vectors)) for person in people.people.values()]
+        return [(person.name, person.pictures) for person in people.people.values()]
 
-    def who(self, people: People, image: np.ndarray) -> str:
-        return people.who(self.faces.describe(image, None))[0]
+    def who(self, image: np.ndarray, known: Known | None = None) -> str:
+        known = known or Known(self.folder, self.faces, self.faces)
+        known.update()
+        return known.who(image, None)[0]
 
     def test_people_survive_a_restart(self) -> None:
         self.people.add("  Анна   Б ", BLUE)
@@ -239,17 +438,28 @@ class PeopleTest(Folder):
         self.people.add("Bob", RED)
         for people in (self.people, People(self.folder, self.faces)):
             self.assertEqual(sorted(self.names(people)), [("Bob", 1), ("Анна Б", 2)])
-            self.assertEqual([self.who(people, image) for image in (BLUE, GREEN, RED)], ["Анна Б", "Анна Б", "Bob"])
+            self.assertEqual([self.who(image) for image in (BLUE, GREEN, RED)], ["Анна Б", "Анна Б", "Bob"])
 
     def test_a_stranger(self) -> None:
-        self.assertEqual(self.who(self.people, BLUE), STRANGER)
+        self.assertEqual(self.who(BLUE), STRANGER)
         self.people.add("Ann", BLUE)
-        self.assertEqual(self.who(self.people, RED), STRANGER)
+        self.assertEqual(self.who(RED), STRANGER)
 
-    def test_removed_from_the_disk(self) -> None:
+    def test_the_camera_process_follows_changes(self) -> None:
+        known = Known(self.folder, self.faces, self.faces)
+        self.assertEqual(self.who(BLUE, known), STRANGER)
         self.people.add("Ann", BLUE)
+        self.assertEqual(self.who(BLUE, known), "Ann")
         self.people.remove(next(iter(self.people.people)))
-        self.assertEqual((self.who(self.people, BLUE), list(self.folder.iterdir())), (STRANGER, []))
+        self.assertEqual((self.who(BLUE, known), list(self.folder.iterdir())), (STRANGER, []))
+
+    def test_a_broken_picture_is_skipped(self) -> None:
+        self.people.add("Ann", BLUE)
+        next(self.folder.glob("*/*.jpg")).with_name("0.jpg").write_bytes(b"broken")
+        with self.assertLogs("people", "WARNING") as logs:
+            known = Known(self.folder, self.faces, self.faces)
+            self.assertEqual([self.who(BLUE, known), self.who(BLUE, known)], ["Ann", "Ann"])
+        self.assertEqual(len(logs.output), 1)
 
     def test_what_cannot_be_added(self) -> None:
         cases = [
@@ -388,7 +598,7 @@ class PageTest(AppCase):
 SEES = """
 import json, time
 for _ in range(4):
-    print(json.dumps({"moving": True, "face": "good", "vector": [1, 0, 0]}))
+    print(json.dumps({"moving": True, "face": "good", "faces": [["Ann", 0.7, [0.4, 0.1, 0.5, 0.2]]]}))
 """
 
 
@@ -405,6 +615,7 @@ class CameraTest(AppCase):
                 entities.CAMERA: "online",
                 entities.SOMEONE: "ON",
                 entities.PERSON: "Ann",
+                entities.PEOPLE: "Ann",
                 entities.RECOGNITION: "ON",
                 entities.HAILO: "offline",
             },
@@ -433,6 +644,46 @@ class CameraTest(AppCase):
             wait_for(lambda: self.app.process not in (None, process))
 
 
+class SeveralPeopleTest(AppCase):
+    def test_who_is_in_the_picture(self) -> None:
+        sent = self.app.entities.states
+
+        def see(*people: tuple[list[float], str | None], seconds: int = 2) -> tuple[str, str]:
+            line = {
+                "moving": True,
+                "objects": ["person"],
+                "people": [[*box, 0.9] for box, _ in people],
+                "face": "good",
+                "faces": [[name, name and 0.7, head(box)] for box, name in people],
+            }
+            for _ in range(5 * seconds):
+                clock.return_value += 0.2
+                self.app.observe(line)
+            return sent[entities.PERSON], sent[entities.PEOPLE]
+
+        with mock.patch("server.time.monotonic", return_value=100.0) as clock:
+            self.assertEqual(see((DESK, "Ann"), (SOFA, "Bob")), ("Ann", "Ann, Bob"))
+            self.assertEqual(see((DESK, None), (SOFA, "Bob"), (DOOR, STRANGER)), ("Ann", "Ann, Bob, stranger"))
+            self.assertEqual(see((DOOR, None), seconds=6), (STRANGER, STRANGER))
+            self.assertEqual(sent[entities.SOMEONE], "ON")
+            self.app.switch(False)
+            self.assertEqual((sent[entities.PERSON], sent[entities.PEOPLE]), (NOBODY, NOBODY))
+
+    def test_without_hailo(self) -> None:
+        for _ in range(3):
+            self.app.observe({"moving": True})
+        self.assertEqual(self.app.state()["here"], [SOMEONE])
+        for _ in range(5):
+            faces = [[STRANGER, 0.1, head(DESK)], [STRANGER, 0.2, head(SOFA)]]
+            self.app.observe({"moving": True, "face": "good", "faces": faces})
+        self.assertEqual(self.app.entities.states[entities.PEOPLE], "stranger, stranger")
+
+    def test_long_names_fit(self) -> None:
+        with mock.patch.object(self.app.everyone, "here", return_value=["Ann"] * 80):
+            self.app.publish()
+        self.assertEqual(len(self.app.entities.states[entities.PEOPLE]), 255)
+
+
 class ObjectsTest(AppCase):
     def test_people_and_chosen_objects(self) -> None:
         app = server.App(self.folder, 30, objects=["cell phone"])
@@ -455,6 +706,22 @@ class ObjectsTest(AppCase):
         self.assertEqual(components["object_cat"], {"platform": "binary_sensor"})
         self.assertNotIn("object_person", components)
         self.assertIn("person", components)
+
+
+class DownloadTest(Folder):
+    def test_only_the_expected_file_is_kept(self) -> None:
+        source, target = self.folder / "source", self.folder / "arcface_r50.hef"
+        source.write_bytes(b"model")
+        right = hashlib.sha256(b"model").hexdigest()
+        with mock.patch("arcface.URL", source.as_uri()):
+            with self.assertLogs("arcface", "ERROR"):
+                self.assertFalse(arcface.download(target))
+            self.assertEqual(list(self.folder.iterdir()), [source])
+            with mock.patch("arcface.SHA256", right):
+                self.assertTrue(arcface.download(target))
+        source.unlink()
+        self.assertTrue(arcface.download(target))
+        self.assertEqual(target.read_bytes(), b"model")
 
 
 class CrashTest(AppCase):
@@ -515,6 +782,37 @@ class EntitiesTest(unittest.TestCase):
         for payload in (b"OFF", b"ON", b"what"):
             device._on_message(device.client, None, mock.Mock(payload=payload))
         self.assertEqual(switched.call_args_list, [mock.call(False), mock.call(True)])
+
+
+class SnapshotTest(AppCase):
+    def press(self, app: server.App) -> list:
+        """What the button sends."""
+        client = mock.Mock()
+        app.entities._on_message(client, None, mock.Mock(topic=entities.TAKE_SNAPSHOT, payload=b"PRESS"))
+        return client.publish.call_args_list
+
+    def test_without_the_option_there_are_none(self) -> None:
+        server.FRAME.write_bytes(b"picture")
+        self.app.observe({"moving": False})
+        self.assertEqual(self.press(self.app), [])
+        client = mock.Mock()
+        self.app.entities._on_connect(client, None, None, mock.Mock(is_failure=False), None)
+        client.subscribe.assert_called_once_with(entities.SET_RECOGNITION, qos=1)
+        components = self.app.entities.device["components"]
+        self.assertEqual(
+            (components["snapshot"], components["take_snapshot"]), ({"platform": "image"}, {"platform": "button"})
+        )
+
+    def test_one_picture_for_each_press(self) -> None:
+        app = server.App(self.folder, 30, snapshots=True)
+        self.assertEqual(app.entities.device["components"]["snapshot"]["image_topic"], entities.SNAPSHOT)
+        server.FRAME.write_bytes(b"picture")
+        self.assertEqual(self.press(app), [])  # left over: the camera does not work
+        app.observe({"moving": False})
+        self.assertEqual(self.press(app), [mock.call(entities.SNAPSHOT, b"picture", qos=1)])
+        app.switch(False)
+        server.FRAME.write_bytes(b"picture")
+        self.assertEqual(self.press(app), [])
 
 
 if __name__ == "__main__":
