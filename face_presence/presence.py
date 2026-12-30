@@ -13,9 +13,11 @@ MOVING_FRAMES = 3  # a change of light lasts one or two
 VOTES = 5
 VOTES_FOR_A_NAME = 3  # a stranger needs all the votes
 SURE = 0.7  # score of a new person: people at a desk got 0.88 and more, a thing in an empty room about 0.5
+STAYS = 0.6  # score that is enough for a person who is there already: that thing got up to 0.55
 SAME_PLACE = 0.3  # overlap of the same person in two pictures
 STEP = 0.5  # seconds in which somebody who walks can be followed without that overlap
 SIMILAR = 2.5  # times larger or smaller such a box may be
+WIDEST = 6  # times the width of the face: a wider box is somebody else, nearer to the camera
 GONE = 5  # seconds: somebody far away or behind another person is not found in every picture
 NEARER = 1.5  # times larger, to become the person the entity "Person" is about
 
@@ -51,9 +53,11 @@ class Figure:
 
     box: Box
     seen: float  # when it was last in the picture
+    score: float
     pictures: int = 1
     name: str | None = None  # also STRANGER
     votes: deque[str] = field(default_factory=lambda: deque(maxlen=VOTES))
+    face: Box | None = None  # while the network has found no box and only the face is followed
 
 
 class Everyone:
@@ -78,8 +82,14 @@ class Everyone:
             # the space around a face stands for the person
             figures = self._follow(now, [(*around(box), 1.0) for _, box in faces])
         else:
-            self._follow(now, single(people))
+            found = self._follow(now, single(people))
             figures = [self._whose(now, box) for _, box in faces]
+            # the network has missed these people, but their faces are there
+            missed = [index for index, figure in enumerate(figures) if figure is None]
+            boxes = [(*around(faces[index][1]), 1.0) for index in missed]
+            for index, figure in zip(missed, self._follow(now, boxes, found + figures), strict=True):
+                figures[index] = figure
+                figure.face = faces[index][1]
         for (identity, _), figure in zip(faces, figures, strict=True):
             if identity and figure:
                 self._vote(figure, identity)
@@ -97,23 +107,33 @@ class Everyone:
         if self.nearest not in named or area(largest.box) > NEARER * area(self.nearest.box):
             self.nearest = largest
 
-    def _follow(self, now: float, people: list[Box]) -> list[Figure | None]:
-        """Find the figure for each box, or start a new one."""
+    def stays(self, now: float) -> bool:
+        """Somebody is still there, also when the network is less certain than for a new person."""
+        return any(figure.seen == now and figure.score >= STAYS for figure in self.figures)
+
+    def _follow(self, now: float, people: list[Box], taken: Sequence[Figure | None] = ()) -> list[Figure | None]:
+        """Find the figure for each box, or start a new one. Those in `taken` have a box already."""
         found: list[Figure | None] = [None] * len(people)
         pairs = [
             (overlap(figure.box, box), index, figure)
             for index, box in enumerate(people)
             for figure in self.figures
-            if overlap(figure.box, box) >= SAME_PLACE or (now - figure.seen <= STEP and walked(figure.box, box))
+            if figure not in taken
+            and (
+                overlap(figure.box, box) >= SAME_PLACE
+                or (now - figure.seen <= STEP and walked(figure.box, box))
+                or (figure.face and belongs(figure.face, box))
+            )
         ]
         for _, index, figure in sorted(pairs, key=lambda pair: -pair[0]):
             if found[index] is None and figure not in found:
                 found[index] = figure
-                figure.box, figure.seen = people[index][:4], now
+                *figure.box, figure.score = people[index]
+                figure.seen, figure.face = now, None
                 figure.pictures += 1
         for index, (*box, score) in enumerate(people):
             if found[index] is None and score >= SURE:
-                found[index] = Figure(box, now)
+                found[index] = Figure(box, now, score)
                 self.figures.append(found[index])
                 # most likely somebody without a name who has just been lost, not one person more
                 lost = [figure for figure in self.figures if figure.seen < now and figure.name in (None, STRANGER)]
@@ -128,7 +148,15 @@ class Everyone:
         around_it = [
             figure for figure in self.figures if figure.seen == now and common(figure.box, face) >= 0.8 * area(face)
         ]
-        return min(around_it, key=lambda figure: area(figure.box), default=None)
+        if around_it:
+            return min(around_it, key=lambda figure: area(figure.box))
+        # or somebody whose box is missing in this picture
+        lost = [figure for figure in self.figures if figure.seen < now and belongs(face, figure.box)]
+        figure = min(lost, key=lambda figure: area(figure.box), default=None)
+        if figure:
+            figure.seen = now
+            figure.pictures += 1
+        return figure
 
     def _vote(self, figure: Figure, identity: str) -> None:
         figure.votes.append(identity)
@@ -162,6 +190,11 @@ def common(one: Box, other: Box) -> float:
     width = min(one[2], other[2]) - max(one[0], other[0])
     height = min(one[3], other[3]) - max(one[1], other[1])
     return max(0.0, width) * max(0.0, height)
+
+
+def belongs(face: Box, person: Box) -> bool:
+    """The box can be the one of the person with this face."""
+    return common(face, person) >= 0.8 * area(face) and person[2] - person[0] <= WIDEST * (face[2] - face[0])
 
 
 def overlap(one: Box, other: Box) -> float:

@@ -110,6 +110,8 @@ class App:
             self.presence.observe(now, active, bool(seen.get("face")))
             if self.presence.someone:
                 self.everyone.observe(now, seen.get("people"), [(name, box) for name, _, box in faces])
+                if self.everyone.stays(now):
+                    self.presence.last_sign = now
             else:
                 self.everyone.leave()
             for name, presence in self.objects.items():

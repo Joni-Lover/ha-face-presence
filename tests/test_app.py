@@ -25,7 +25,7 @@ import entities  # noqa: E402
 import objects  # noqa: E402
 import server  # noqa: E402
 from people import Known, People  # noqa: E402
-from presence import NOBODY, SOMEONE, STRANGER, Everyone, Presence  # noqa: E402
+from presence import NOBODY, SOMEONE, STRANGER, SURE, Everyone, Presence  # noqa: E402
 from vision import flaw  # noqa: E402
 
 
@@ -216,6 +216,34 @@ class EveryoneTest(unittest.TestCase):
         self.assertEqual(self.see((SOFA,), score=0.6)[1], [])
         self.see((SOFA,), score=0.75)
         self.assertEqual(self.see((SOFA,), score=0.55, times=100)[1], [SOMEONE])
+
+    def faces(self, *faces: tuple[str | None, list[float]], bodies: tuple = (), times: int = 5) -> list[str]:
+        """Faces are searched for in some of the pictures only."""
+        for _ in range(times):
+            self.now += 0.5
+            self.everyone.observe(self.now, [[*box, 0.9] for box in bodies], list(faces))
+        return self.everyone.here()
+
+    def test_a_face_is_enough_when_the_body_is_not_found(self) -> None:
+        self.assertEqual(self.faces(("Ann", head(DESK)), (STRANGER, head(SOFA))), ["Ann", STRANGER])
+        self.assertEqual(self.everyone.person(), "Ann")
+        self.assertEqual(self.faces(times=11), [])
+
+    def test_a_body_that_is_found_later_is_not_one_more_person(self) -> None:
+        self.faces(("Ann", head(DESK)))
+        for _ in range(3):
+            self.assertEqual(self.faces(bodies=(DESK,), times=1), ["Ann"])
+            self.assertEqual(self.faces(("Ann", head(DESK)), times=1), ["Ann"])
+        self.assertEqual(self.faces((None, head(DESK)), times=20), ["Ann"])
+
+    def test_a_face_far_behind_does_not_keep_the_name_of_who_has_left(self) -> None:
+        behind = [0.49, 0.2, 0.52, 0.24]
+        self.faces(("Ann", head(DESK)), bodies=(DESK,))
+        self.assertEqual(self.faces((None, behind), times=12), [SOMEONE])
+        # and who sits down in front of it does not get its name
+        self.faces(("Bob", behind))
+        self.assertEqual(self.faces(bodies=(DESK,), times=1), ["Bob"])
+        self.assertEqual(self.faces(bodies=(DESK,), times=12), [SOMEONE])
 
     def test_a_face_belongs_to_the_smallest_person_around_it(self) -> None:
         behind = [0.6, 0.06, 0.69, 0.3]
@@ -669,6 +697,25 @@ class SeveralPeopleTest(AppCase):
             self.assertEqual(sent[entities.SOMEONE], "ON")
             self.app.switch(False)
             self.assertEqual((sent[entities.PERSON], sent[entities.PEOPLE]), (NOBODY, NOBODY))
+
+    def test_somebody_who_is_seen_less_well_stays(self) -> None:
+        sent = self.app.entities.states
+
+        def see(score: float, face: bool = False, seconds: int = 60) -> tuple[str, str]:
+            line = {"moving": False, "objects": ["person"] if score >= SURE else [], "people": [[*DESK, score]]}
+            if face:
+                line |= {"face": "good", "faces": [["Ann", 0.7, head(DESK)]]}
+            for _ in range(5 * seconds):
+                clock.return_value += 0.2
+                self.app.observe(line)
+            return sent[entities.SOMEONE], sent[entities.PEOPLE]
+
+        with mock.patch("server.time.monotonic", return_value=100.0) as clock:
+            self.assertEqual(see(0.65), ("OFF", NOBODY))
+            self.assertEqual(see(0.9, face=True), ("ON", "Ann"))
+            self.assertEqual(see(0.65), ("ON", "Ann"))
+            # a thing in an empty room got up to 0.55
+            self.assertEqual(see(0.55), ("OFF", NOBODY))
 
     def test_without_hailo(self) -> None:
         for _ in range(3):
