@@ -90,12 +90,12 @@ class Watcher:
 
         A small or turned face can tell who somebody is, but not that somebody is a stranger.
         """
-        self.known.update()
+        ready = self.known.update()  # before that, somebody known would be a stranger
         compared = []
         for face in faces[:MAX_FACES]:
             enough = self.known.describer.same_flawed_person if flaw(face) else 0
-            name, similarity = (None, None) if enough is None else self.known.who(image, face)
-            if enough and similarity < enough:
+            name, similarity = self.known.who(image, face) if ready and enough is not None else (None, None)
+            if enough and name and similarity < enough:
                 name, similarity = None, None
             x, y, width, height = (float(value) for value in face[:4] / max(image.shape))
             compared.append((name, similarity, [round(value, 3) for value in (x, y, x + width, y + height)]))

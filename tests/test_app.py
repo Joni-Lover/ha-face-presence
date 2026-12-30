@@ -354,6 +354,27 @@ class WatcherTest(Folder):
         self.faces.found = [face(nose=1)]
         self.assertEqual(self.look(self.room, 0), {"moving": True, "face": "turned", "faces": [[None, None, FACE]]})
 
+    def test_many_pictures_of_people_do_not_silence_the_camera(self) -> None:
+        self.faces.found = [face()]
+        people = People(self.folder, self.faces)
+        for _ in range(4):
+            people.add("Ann", BLUE)
+        clock = [100.0]
+        describe = self.faces.describe
+
+        def slowly(*args) -> np.ndarray:
+            clock[0] += 10
+            return describe(*args)
+
+        names, longest = [], 0.0
+        with mock.patch("time.monotonic", lambda: clock[0]), mock.patch.object(self.faces, "describe", slowly):
+            for now in range(4):
+                before = clock[0]
+                names.append(self.look(BLUE, now)["faces"][0][0])
+                longest = max(longest, clock[0] - before)
+        self.assertLess(longest, server.SILENCE)
+        self.assertEqual(names, [None, None, None, "Ann"])  # nobody is a stranger before all are compared
+
     def test_flaws(self) -> None:
         self.assertEqual([flaw(face()), flaw(face(size=40)), flaw(face(nose=0.05))], [None, "small", "turned"])
 

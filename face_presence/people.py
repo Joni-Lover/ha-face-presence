@@ -6,6 +6,7 @@ The server changes them (People), the camera process compares faces with them (K
 import logging
 import secrets
 import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,7 @@ _LOGGER = logging.getLogger(__name__)
 
 MAX_PICTURES = 20
 MAX_NAME = 40
+LOAD_FOR = 1  # seconds in a row; the server restarts a camera that is silent for long
 
 
 @dataclass
@@ -92,12 +94,15 @@ class Known:
         self.describer = describer
         self.vectors: dict[Path, tuple[str, np.ndarray] | None] = {}  # None: cannot be used
 
-    def update(self) -> None:
-        """Follow what the server has added and deleted."""
+    def update(self) -> bool:
+        """Follow what the server has added and deleted; False when there was no time for all of it."""
+        end = time.monotonic() + LOAD_FOR
         pictures = set(self.folder.glob("*/*.jpg"))
         for path in self.vectors.keys() - pictures:
             del self.vectors[path]
         for path in sorted(pictures - self.vectors.keys()):
+            if time.monotonic() >= end:
+                return False
             image = cv2.imread(str(path))
             faces = [] if image is None else self.faces.find(image)
             if not faces or flaw(faces[0]):
@@ -109,6 +114,7 @@ class Known:
             except FileNotFoundError:
                 continue  # deleted just now
             self.vectors[path] = name, self.describer.describe(image, faces[0])
+        return True
 
     def who(self, image: np.ndarray, face: np.ndarray) -> tuple[str, float]:
         """The most similar person, or STRANGER, and the similarity."""
