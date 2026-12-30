@@ -216,7 +216,9 @@ class Entities:
 
     def _on_message(self, client: mqtt.Client, userdata, message: mqtt.MQTTMessage) -> None:
         if message.topic == TAKE_SNAPSHOT:
-            if self.snapshot and (picture := self.snapshot()):
+            # a message the broker has kept is not somebody who presses the button
+            pressed = message.payload == b"PRESS" and not message.retain
+            if pressed and self.snapshot and (picture := self.snapshot()):
                 client.publish(SNAPSHOT, picture, qos=1)  # not retained: the broker must not keep it
                 _LOGGER.info("a snapshot was sent to Home Assistant")
         elif message.payload in (b"ON", b"OFF"):

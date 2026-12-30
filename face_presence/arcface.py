@@ -48,9 +48,11 @@ class ArcFace:
 
 
 def download(path: Path) -> bool:
-    """Fetch the model once; False when that did not work."""
+    """Fetch the model unless it is there and undamaged; False when that did not work."""
     if path.exists():
-        return True
+        with path.open("rb") as file:
+            if hashlib.file_digest(file, "sha256").hexdigest() == SHA256:
+                return True
     _LOGGER.info("ArcFace R50 is downloaded from Hailo (49 MB). Its authors allow non-commercial research only")
     part = path.with_suffix(".part")
     found = hashlib.sha256()

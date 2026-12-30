@@ -767,9 +767,15 @@ class DownloadTest(Folder):
             self.assertEqual(list(self.folder.iterdir()), [source])
             with mock.patch("arcface.SHA256", right):
                 self.assertTrue(arcface.download(target))
-        source.unlink()
-        self.assertTrue(arcface.download(target))
-        self.assertEqual(target.read_bytes(), b"model")
+                # a damaged file is replaced
+                target.write_bytes(b"mod")
+                self.assertTrue(arcface.download(target))
+                self.assertEqual(target.read_bytes(), b"model")
+                source.unlink()
+                self.assertTrue(arcface.download(target))
+                target.write_bytes(b"mod")
+                with self.assertLogs("arcface", "ERROR"):
+                    self.assertFalse(arcface.download(target))
 
 
 class CrashTest(AppCase):
@@ -833,10 +839,11 @@ class EntitiesTest(unittest.TestCase):
 
 
 class SnapshotTest(AppCase):
-    def press(self, app: server.App) -> list:
+    def press(self, app: server.App, payload: bytes = b"PRESS", retain: bool = False) -> list:
         """What the button sends."""
         client = mock.Mock()
-        app.entities._on_message(client, None, mock.Mock(topic=entities.TAKE_SNAPSHOT, payload=b"PRESS"))
+        message = mock.Mock(topic=entities.TAKE_SNAPSHOT, payload=payload, retain=retain)
+        app.entities._on_message(client, None, message)
         return client.publish.call_args_list
 
     def test_without_the_option_there_are_none(self) -> None:
@@ -858,6 +865,8 @@ class SnapshotTest(AppCase):
         self.assertEqual(self.press(app), [])  # left over: the camera does not work
         app.observe({"moving": False})
         self.assertEqual(self.press(app), [mock.call(entities.SNAPSHOT, b"picture", qos=1)])
+        # nobody has pressed the button now
+        self.assertEqual((self.press(app, b""), self.press(app, b"ON"), self.press(app, retain=True)), ([], [], []))
         app.switch(False)
         server.FRAME.write_bytes(b"picture")
         self.assertEqual(self.press(app), [])
