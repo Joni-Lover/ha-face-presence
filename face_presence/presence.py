@@ -83,7 +83,10 @@ class Everyone:
             figures = self._follow(now, [(*around(box), 1.0) for _, box in faces])
         else:
             found = self._follow(now, single(people))
-            figures = [self._whose(now, box) for _, box in faces]
+            figures: list[Figure | None] = [None] * len(faces)
+            # the largest face within a box is the one of the person, another one is of somebody behind
+            for index in sorted(range(len(faces)), key=lambda index: -area(faces[index][1])):
+                figures[index] = self._whose(now, faces[index][1], figures)
             # the network has missed these people, but their faces are there
             missed = [index for index, figure in enumerate(figures) if figure is None]
             boxes = [(*around(faces[index][1]), 1.0) for index in missed]
@@ -143,17 +146,14 @@ class Everyone:
                     found[index].pictures += figure.pictures
         return found
 
-    def _whose(self, now: float, face: Box) -> Figure | None:
-        """The smallest figure the face is in: a person behind can be within the box of another."""
-        around_it = [
-            figure for figure in self.figures if figure.seen == now and common(figure.box, face) >= 0.8 * area(face)
-        ]
-        if around_it:
-            return min(around_it, key=lambda figure: area(figure.box))
-        # or somebody whose box is missing in this picture
-        lost = [figure for figure in self.figures if figure.seen < now and belongs(face, figure.box)]
-        figure = min(lost, key=lambda figure: area(figure.box), default=None)
-        if figure:
+    def _whose(self, now: float, face: Box, taken: Sequence[Figure | None]) -> Figure | None:
+        """The smallest figure the face is in: a person behind can be within the box of another.
+
+        Those in `taken` have a face already. Somebody whose box is missing in this picture comes last.
+        """
+        around_it = [figure for figure in self.figures if figure not in taken and belongs(face, figure.box)]
+        figure = min(around_it, key=lambda figure: (figure.seen < now, area(figure.box)), default=None)
+        if figure and figure.seen < now:
             figure.seen = now
             figure.pictures += 1
         return figure

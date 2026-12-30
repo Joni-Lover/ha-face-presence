@@ -236,6 +236,19 @@ class EveryoneTest(unittest.TestCase):
             self.assertEqual(self.faces(("Ann", head(DESK)), times=1), ["Ann"])
         self.assertEqual(self.faces((None, head(DESK)), times=20), ["Ann"])
 
+    def test_two_faces_in_one_box_are_two_people(self) -> None:
+        behind = [0.6, 0.1, 0.64, 0.16]
+        for faces in ((("Ann", head(DESK)), ("Bob", behind)), (("Bob", behind), ("Ann", head(DESK)))):
+            self.everyone.leave()
+            self.assertEqual(self.faces(*faces, bodies=(DESK,)), ["Ann", "Bob"])
+            self.assertEqual(self.everyone.nearest.box, DESK)
+            # Ann leaves, and her name goes with her
+            self.assertEqual(self.faces(("Bob", behind), times=12), ["Bob"])
+        # the one in front has turned away: the name behind is not theirs
+        self.everyone.leave()
+        self.assertEqual(self.faces(("Bob", behind), bodies=(DESK,)), ["Bob", SOMEONE])
+        self.assertEqual(self.faces(bodies=(DESK,), times=12), [SOMEONE])
+
     def test_a_face_far_behind_does_not_keep_the_name_of_who_has_left(self) -> None:
         behind = [0.49, 0.2, 0.52, 0.24]
         self.faces(("Ann", head(DESK)), bodies=(DESK,))
