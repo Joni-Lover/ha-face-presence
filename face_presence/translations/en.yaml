@@ -2,3 +2,11 @@ configuration:
   away_delay:
     name: Delay before "nobody"
     description: Seconds without movement and faces after which the app decides that everybody has left.
+  hailo:
+    name: Use the Hailo chip
+    description: >-
+      Finds people even when they sit still, and objects. Turn it off if another app needs the chip.
+      Without the chip people are noticed by movement.
+  objects:
+    name: Objects
+    description: Each chosen object gets its own sensor. Only with the Hailo chip.

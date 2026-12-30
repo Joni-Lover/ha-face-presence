@@ -7,15 +7,18 @@ import os
 import socket
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 
 import paho.mqtt.client as mqtt
+
+from objects import NAMES
 
 _LOGGER = logging.getLogger(__name__)
 
 BASE = "face_presence"
 STATUS = f"{BASE}/status"
 CAMERA = f"{BASE}/camera"
+HAILO = f"{BASE}/hailo"
 SOMEONE = f"{BASE}/someone"
 PERSON = f"{BASE}/person"
 RECOGNITION = f"{BASE}/recognition"
@@ -60,6 +63,30 @@ DEVICE = {
 }
 
 
+def key(name: str) -> str:
+    return name.replace(" ", "_")
+
+
+def object_topic(name: str) -> str:
+    return f"{BASE}/object/{key(name)}"
+
+
+def device(objects: Iterable[str]) -> dict:
+    """The device with a sensor for each of the chosen objects."""
+    # all but the person; Home Assistant removes a component of which only the platform is left
+    components = {f"object_{key(name)}": {"platform": "binary_sensor"} for name in NAMES[1:]}
+    for name in objects:
+        components[f"object_{key(name)}"] |= {
+            "unique_id": f"{BASE}_object_{key(name)}",
+            "name": name.capitalize(),
+            "icon": "mdi:shape",
+            "state_topic": object_topic(name),
+            "availability": [*_APP_AND_CAMERA, {"topic": HAILO}],
+            "availability_mode": "all",
+        }
+    return DEVICE | {"components": DEVICE["components"] | components}
+
+
 class UnixConnection(http.client.HTTPConnection):
     """HTTP over the Unix socket the Supervisor gives every app."""
 
@@ -100,8 +127,9 @@ def broker() -> dict | None:
 
 
 class Entities:
-    def __init__(self, switched: Callable[[bool], None]) -> None:
+    def __init__(self, switched: Callable[[bool], None], objects: Iterable[str] = ()) -> None:
         self.switched = switched
+        self.device = device(objects)
         self.connected = False
         self.states: dict[str, str] = {}
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=BASE)
@@ -138,7 +166,7 @@ class Entities:
             return
         _LOGGER.info("connected to the MQTT broker")
         client.subscribe(SET_RECOGNITION, qos=1)
-        client.publish(DISCOVERY, json.dumps(DEVICE), qos=1, retain=True)
+        client.publish(DISCOVERY, json.dumps(self.device), qos=1, retain=True)
         self.connected = True
         for topic, payload in list(self.states.items()):
             client.publish(topic, payload, qos=1, retain=True)

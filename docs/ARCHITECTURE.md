@@ -1,6 +1,6 @@
 # Architecture
 
-Status: steps 0 and 1 [below](#steps) are implemented: everything runs on the CPU.
+Status: steps 0 to 2 [below](#steps) are implemented. Step 2 runs on a real Hailo-8L since 30 December 2026.
 
 The app tells Home Assistant **who** is at the desk. What happens then is an ordinary automation.
 
@@ -8,7 +8,7 @@ The app tells Home Assistant **who** is at the desk. What happens then is an ord
 presence sensor (optional) ──► switch "Recognition"
                                      │ on
 CSI camera ──► 1. is anyone there? ──► 2. where is the face? ──► 3. whose face? ──► 4. decision ──► MQTT ──► Home Assistant
-               IMX500 or CPU           Hailo or CPU              Hailo or CPU       CPU
+               Hailo or CPU            CPU                       CPU                CPU
 ```
 
 ## Layers
@@ -17,14 +17,14 @@ Each layer runs only when the one before it has found something, so an empty roo
 
 | Layer | Accelerated | Always available | Rate |
 |---|---|---|---|
-| 1. Someone in the picture | SSD MobileNetV2 inside the Sony IMX500 | difference between small frames | a few times a second, all the time |
-| 2. Find the face | Hailo | YuNet | only while someone is there |
-| 3. Describe the face | Hailo | SFace | for every face that is large enough and looks at the camera |
+| 1. Someone in the picture | YOLOX on Hailo, later perhaps a network inside the Sony IMX500 | difference between small frames | five times a second, all the time |
+| 2. Find the face | – | YuNet | twice a second, only while someone is there |
+| 3. Describe the face | – | SFace | for every face that is large enough and looks at the camera |
 | 4. Decide | – | several matching frames in a row, a delay before "gone" | with layer 3 |
 
 The IMX500 runs one network at a time and no face network is available for it, so it gets layer 1. It delivers the picture together with the result, so layers 2 and 3 use the same frame.
 
-With steps 2 and 3 a version of a layer will be chosen at start: accelerated if it works, otherwise the CPU, with a line in the log.
+The version of layer 1 is chosen at start: Hailo if it works, otherwise the CPU, with a line in the log. If the chip fails later, the app goes on with the CPU until the camera process is restarted.
 
 ## Constraints that shaped this
 
@@ -34,10 +34,11 @@ With steps 2 and 3 a version of a layer will be chosen at start: accelerated if 
 | Docker hides `/sys/firmware`, so libcamera names the camera differently from what picamera2 looks for | The lookup is bypassed when the network is loaded |
 | The driver keeps a network that failed to start and then refuses plain video as well | The network is always cleared, also after a crash |
 | HailoRT must be exactly the version of the host driver (4.21.0 in Home Assistant OS 18.5) | It is pinned. After an OS update that changes the driver, the app continues on the CPU until its own update |
-| The published Python module of HailoRT 4.21.0 is built for numpy 1, which does not exist for Python 3.13 of Debian 13 | The hardware check uses `hailortcli`. For step 2: a separate process with Python 3.11, or a module built by us |
+| The published Python module of HailoRT 4.21.0 is built for numpy 1, which does not exist for Python 3.13 of Debian 13 | `detect.c`, a small library over the C interface of HailoRT, returns the best score of each class. It is compiled during the image build |
 | Without the HailoRT service one process owns the chip | Another app using Hailo (Whisper, Frigate) means the CPU here. Documented, not worked around |
-| The InsightFace models (SCRFD, ArcFace), also as compiled by Hailo, are for non-commercial research only | The image ships YuNet (MIT) and SFace (Apache-2.0). For Hailo: the same two compiled by us, or a file the user supplies |
+| The weights of InsightFace (SCRFD, ArcFace) are for non-commercial research only. The model zoo of Hailo lists them as MIT, which is the license of their code | Faces stay on the CPU with YuNet (MIT) and SFace (Apache-2.0), see [Models for Hailo](#models-for-hailo) |
 | Descriptions of different models cannot be compared | Only the pictures of faces are stored. They are described again at every start |
+| Home Assistant OS reserves only 64 MB of contiguous memory (CMA) and shares it with the display. On a Pi 5 Raspberry Pi OS takes camera buffers from normal memory through a link that Home Assistant OS does not have | `camera.py` asks for `/dev/dma_heap/system` first |
 | Camera and Hailo libraries can crash or hang | `camera.py` runs in a separate process and tells the server one JSON line per picture. The server restarts it when it ends or is silent for 30 seconds |
 | The Raspberry Pi camera packages follow Debian's Python | Base image `debian:trixie-slim` with Python 3.13, not `python:*` |
 
@@ -52,15 +53,31 @@ Raspberry Pi 5 (8 GB), Home Assistant OS 18.5, 2026-12-29, with the hardware che
 | Describe a face on the CPU (SFace) | not measured yet: no face was found in the picture |
 | Hailo-8L, MobileNetV2 | about 418 pictures a second, 2.2 ms each |
 | The whole app 0.1.0 with someone in the picture | 2.3% of the processor, 207 MB of memory (one sample) |
+| The whole app 0.2.0 with Hailo and someone in the picture | 3.0% and 3.8% of the processor, 352 and 383 MB of memory (two samples) |
+| The same while the video of the page is watched | 9.4% of the processor on average, 397 MB of memory, about 6 Mbit/s (one watch of 20 seconds) |
 | Network inside the IMX500 | does not start: the kernel finds no `imx500_loader.fpk` |
 
-At five pictures a second layer 2 is busy 30 of every 200 ms (OpenCV may use all four cores in that time), so the CPU version is not only a fallback: Hailo is an improvement for later, not a condition.
+Faces are searched for twice a second, 30 ms each, so moving that to the chip would save little.
+
+## Models for Hailo
+
+From the [model zoo](https://github.com/hailo-ai/hailo_model_zoo/tree/v2.15/docs/public_models/HAILO8L) for HailoRT 4.21. Accuracy and pictures a second on a Hailo-8L as published by Hailo:
+
+| Task | Model | Accuracy, speed | License | Decision |
+|---|---|---|---|---|
+| People and objects | YOLOX-S (leaky) | 37.3 mAP, 109 | Apache-2.0 | used: the list of objects comes ready from HailoRT |
+| | DAMO-YOLO T | 40.7 mAP, 124 | Apache-2.0 | better, but its raw output has to be decoded by us |
+| | YOLOv8, v11 | 44.0 and 45.4 mAP (S), 109 and 91 | AGPL-3.0 | not needed with the two above |
+| Faces | SCRFD 2.5G | 76.3 mAP, 200 | weights for research only | not used |
+| | RetinaFace MobileNet | 81.3 mAP, 75 | MIT | possible; finds smaller faces, but those are too small to compare |
+| Whose face | ArcFace MobileFaceNet | 99.4 % LFW, 1666 | weights for research only | not used |
+| Pose | CenterPose, YOLOv8-Pose S | 53.4 and 56.4 mAP, 56 and 107 | MIT, AGPL-3.0 | no entity needs it yet |
 
 ## Home Assistant side
 
 - **Entities** through MQTT discovery (`services: mqtt:want`; the Supervisor supplies the login): occupancy "Someone", sensor "Person" (a name, `stranger` or `nobody`; Home Assistant uses `unknown` for a sensor without a value), switch "Recognition". The alternatives are worse: states written through the API disappear at a restart and have no unique ID, and a custom integration is a second thing to install.
-- **Page** through Ingress: live picture, adding and deleting people. The Supervisor lets only administrators in. No port is published, and only the Ingress address of the Supervisor is served.
-- **Permissions**: `video`, `udev` and the DMA heaps, with step 2 also `/dev/hailo0`. No `full_access`, no privileges, no Home Assistant API and no token. An AppArmor profile is written once the set of files is known from a real run.
+- **Page** through Ingress: live video, adding and deleting people. The video is a stream of JPEG pictures, because the Raspberry Pi 5 has no hardware encoder for video. Each comes after its length: Ingress removes the boundary from the content type of a usual MJPEG stream, and the browser then shows nothing. While it is watched the camera takes 20 to 30 pictures a second instead of five; people and faces are looked for as often as before, in a thread of their own. The Supervisor lets only administrators in. No port is published, and only the Ingress address of the Supervisor is served.
+- **Permissions**: `video`, `udev` and the DMA heaps, `/dev/hailo0`. No `full_access`, no privileges, no Home Assistant API and no token. An AppArmor profile is written once the set of files is known from a real run.
 - **Architecture**: `aarch64` only, tested on a Raspberry Pi 5.
 - **Packaging** as in [wyoming-tinyasr](https://github.com/Joni-Lover/wyoming-tinyasr): everything pinned by digest or checksum, prebuilt signed images from the first release on, translations, tests without hardware.
 
@@ -148,6 +165,6 @@ To calibrate: sit still and raise the hold time until the sensor stays on, then 
 
 0. **Hardware check** – picture, faces on the CPU, Hailo and the camera network, on the real device. Done, kept as the separate app `hardware_check/` for steps 2 and 3.
 1. **Works on the CPU** – all four layers, enrolment page, MQTT entities. Written; the thresholds still have to be tried on a real desk.
-2. **Hailo** – layers 2 and 3, if the check shows that it is worth it.
+2. **Hailo** – layer 1 and objects. Runs on a real chip; the score threshold for objects still has to be tried over a longer time.
 3. **Camera network** – layer 1 in the IMX500, once the firmware question is answered.
 4. **Publication** – the repository, CI and the release workflow exist. Still to come: a release with signed images, an AppArmor profile, a blueprint.
