@@ -214,7 +214,7 @@ class Page(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def video(self) -> None:
-        """The newest picture again and again, until the page is closed or the camera is turned off.
+        """The newest picture again and again, until the page is closed or the camera stops.
 
         Each one comes after its length in four bytes. The usual multipart/x-mixed-replace does not work here:
         Home Assistant forwards its content type without the boundary. A slow connection gets fewer pictures.
@@ -225,7 +225,7 @@ class Page(BaseHTTPRequestHandler):
         self.end_headers()
         sent = changed(VIDEO)  # left over from the last time
         try:
-            while self.app.enabled.is_set():
+            while self.app.enabled.is_set() and self.app.sees:
                 WATCHED.touch()
                 newest = changed(VIDEO)
                 if newest != sent and (picture := read(VIDEO)):

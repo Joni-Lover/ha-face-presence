@@ -38,6 +38,7 @@ class Objects:
 
     def _check(self, status: int) -> None:
         if status:
+            self.library.detect_close()  # nothing is found any more: free the chip
             raise HailoError(f"{self.library.detect_error(status).decode()} ({status})")
 
     def find(self, image: np.ndarray) -> list[str]:

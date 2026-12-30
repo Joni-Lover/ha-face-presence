@@ -6,17 +6,17 @@
 
 #define CHECK(call) do { hailo_status status = (call); if (status != HAILO_SUCCESS) return status; } while (0)
 
+static hailo_vdevice device;
+static hailo_hef hef;
 static hailo_output_vstream output;
 static hailo_input_vstream input;
 static uint32_t classes;
 static size_t result_size;
 static float *result;
 
-/* Load the network. The chip stays in use until the process ends. */
+/* Load the network. The chip stays in use until detect_close, which is also needed after an error. */
 int detect_open(const char *path)
 {
-    hailo_vdevice device;
-    hailo_hef hef;
     hailo_configure_params_t configuration = {0};
     hailo_configured_network_group network;
     hailo_input_vstream_params_by_name_t input_params;
@@ -38,6 +38,25 @@ int detect_open(const char *path)
     CHECK(hailo_get_output_vstream_frame_size(output, &result_size));
     result = malloc(result_size);
     return result ? HAILO_SUCCESS : HAILO_OUT_OF_HOST_MEMORY;
+}
+
+/* Let other programs use the chip. */
+void detect_close(void)
+{
+    if (output)
+        (void)hailo_release_output_vstreams(&output, 1);
+    if (input)
+        (void)hailo_release_input_vstreams(&input, 1);
+    if (hef)
+        (void)hailo_release_hef(hef);
+    if (device)
+        (void)hailo_release_vdevice(device);
+    free(result);
+    output = NULL;
+    input = NULL;
+    hef = NULL;
+    device = NULL;
+    result = NULL;
 }
 
 /* The best score of every class; `count` is the number of classes the caller expects. */

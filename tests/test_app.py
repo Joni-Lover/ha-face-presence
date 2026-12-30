@@ -75,6 +75,7 @@ class FakeHailo:
         self.status = status
         self.scores = scores
         self.detect_error = mock.Mock(return_value=b"HAILO_ERROR")
+        self.detect_close = mock.Mock()
 
     def detect_open(self, path: bytes) -> int:
         return self.status
@@ -201,10 +202,13 @@ class HailoTest(unittest.TestCase):
             seen = self.watcher.look(self.room, 0)
         self.assertEqual(seen, {"moving": True, "face": None})
         self.assertEqual(self.watcher.look(self.room, 20), {"moving": False})
+        self.chip.detect_close.assert_called_once()
 
     def test_no_chip(self) -> None:
+        chip = FakeHailo(status=61)
         with self.assertRaisesRegex(objects.HailoError, "HAILO_ERROR"):
-            objects.Objects(FakeHailo(status=61))
+            objects.Objects(chip)
+        chip.detect_close.assert_called_once()
 
     def test_the_picture_fits_the_network(self) -> None:
         for size in ((720, 1280, 3), (1280, 720, 3)):
@@ -330,6 +334,8 @@ class PageTest(AppCase):
         self.assertEqual(self.ask("POST", "/people", {"name": "Ann"})[0], 200)
 
     def test_the_video(self) -> None:
+        self.assertEqual(self.ask("GET", "/video"), (200, b""))  # the camera does not work
+        self.app.sees = True
         server.VIDEO.write_bytes(b"old")
         connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=10)
         self.addCleanup(connection.close)
@@ -344,8 +350,9 @@ class PageTest(AppCase):
             picture = server.VIDEO.read_bytes()
             self.assertEqual(int.from_bytes(response.read(4)), len(picture))
             self.assertEqual(response.read(len(picture)), picture)
-        self.app.switch(False)
+        self.app.sees = False
         self.assertEqual(response.read(), b"")
+        self.app.switch(False)
         self.assertFalse(server.VIDEO.exists())
 
     def test_nobody_watches(self) -> None:
