@@ -16,10 +16,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import arcface
 import entities
 from objects import PERSON
 from people import People
-from presence import Presence
+from presence import NOBODY, SOMEONE, Everyone, Presence
 from vision import Faces
 
 _LOGGER = logging.getLogger("face_presence")
@@ -36,11 +37,18 @@ MAX_BODY = 16 * 1024 * 1024
 SILENCE = 30  # seconds without a picture after which the camera process is restarted
 PAUSE = 10  # seconds before a restart
 OBJECT_GONE = 10  # seconds without an object after which it is gone
-CAMERA = [sys.executable, str(HERE / "camera.py")]
+CAMERA = [sys.executable, str(HERE / "camera.py"), str(DATA / "people")]
 
 
 class App:
-    def __init__(self, data: Path, away_delay: float, camera: list[str] = CAMERA, objects: Iterable[str] = ()) -> None:
+    def __init__(
+        self,
+        data: Path,
+        away_delay: float,
+        camera: list[str] = CAMERA,
+        objects: Iterable[str] = (),
+        snapshots: bool = False,
+    ) -> None:
         self.lock = threading.RLock()
         self.off = data / "recognition_off"  # the choice survives a restart
         self.enabled = threading.Event()
@@ -48,8 +56,9 @@ class App:
             self.enabled.set()
         self.people = People(data / "people", Faces())
         self.presence = Presence(away_delay)
+        self.everyone = Everyone(away_delay)
         self.objects = {name: Presence(OBJECT_GONE) for name in objects}  # the chosen ones
-        self.entities = entities.Entities(self.switch, self.objects)
+        self.entities = entities.Entities(self.switch, self.objects, self.snapshot if snapshots else None)
         self.command = camera
         self.process: subprocess.Popen | None = None
         self.heard = 0.0  # when the camera process last said something
@@ -71,8 +80,13 @@ class App:
                     self.process.kill()
             self.publish()
 
+    def snapshot(self) -> bytes | None:
+        """The newest picture, None while the camera is off or does not work."""
+        with self.lock:
+            return read(FRAME) if self.enabled.is_set() and self.sees else None
+
     def _forget(self) -> None:
-        for presence in (self.presence, *self.objects.values()):
+        for presence in (self.presence, self.everyone, *self.objects.values()):
             presence.leave()
         self.face = self.similarity = self.visible = None
         FRAME.unlink(missing_ok=True)
@@ -85,28 +99,42 @@ class App:
                 return
             now = self.heard = time.monotonic()
             self.sees = True
-            identity = None
             if "face" in seen:
                 self.face = seen["face"]
                 self.similarity = None
-            if "vector" in seen:
-                identity, self.similarity = self.people.who(np.array(seen["vector"]))
+            faces = seen.get("faces", ())
+            if faces:
+                self.similarity = faces[0][1]
             self.visible = seen.get("objects")
             active = seen["moving"] if self.visible is None else PERSON in self.visible
-            self.presence.observe(now, active, bool(seen.get("face")), identity)
+            self.presence.observe(now, active, bool(seen.get("face")))
+            if self.presence.someone:
+                self.everyone.observe(now, seen.get("people"), [(name, box) for name, _, box in faces])
+                if self.everyone.stays(now):
+                    self.presence.last_sign = now
+            else:
+                self.everyone.leave()
             for name, presence in self.objects.items():
-                presence.observe(now, name in (self.visible or ()), False, None)
+                presence.observe(now, name in (self.visible or ()))
             self.publish()
 
     def tick(self) -> None:
         with self.lock:
             now = time.monotonic()
-            for presence in (self.presence, *self.objects.values()):
+            for presence in (self.presence, self.everyone, *self.objects.values()):
                 presence.tick(now)
+            if not self.presence.someone:
+                self.everyone.leave()
             if self.process and now - self.heard > SILENCE:
                 _LOGGER.error("no picture for %d seconds, the camera is restarted", SILENCE)
                 self.process.kill()
             self.publish()
+
+    def here(self) -> list[str]:
+        """Everybody in the picture."""
+        # movement without a face, when nothing else finds people
+        unseen = [SOMEONE] if self.presence.someone and self.visible is None else []
+        return self.everyone.here() or unseen
 
     def publish(self) -> None:
         on = self.enabled.is_set()
@@ -114,7 +142,8 @@ class App:
             {
                 entities.CAMERA: "online" if self.sees or not on else "offline",
                 entities.SOMEONE: "ON" if self.presence.someone else "OFF",
-                entities.PERSON: self.presence.person,
+                entities.PERSON: self.everyone.person(),
+                entities.PEOPLE: ", ".join(self.here())[: entities.MAX_STATE] or NOBODY,
                 entities.RECOGNITION: "ON" if on else "OFF",
                 entities.HAILO: "online" if self.visible is not None or not on else "offline",
             }
@@ -128,12 +157,13 @@ class App:
                 "camera": self.sees,
                 "mqtt": self.entities.connected,
                 "someone": self.presence.someone,
-                "person": self.presence.person,
+                "person": self.everyone.person(),
+                "here": self.here() or ([SOMEONE] if self.presence.someone else []),
                 "face": self.face,
                 "similarity": self.similarity,
                 "objects": self.visible,
                 "people": [
-                    {"id": key, "name": person.name, "pictures": len(person.vectors)}
+                    {"id": key, "name": person.name, "pictures": person.pictures}
                     for key, person in self.people.people.items()
                 ],
             }
@@ -288,12 +318,21 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # how the Supervisor stops the app
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     options = json.loads(read(DATA / "options.json") or "{}")
-    camera = CAMERA if options.get("hailo", True) else [*CAMERA, "--no-hailo"]
-    app = App(DATA, options.get("away_delay", 30), camera, options.get("objects", ()))
+    hailo = options.get("hailo", True)
+    camera = CAMERA if hailo else [*CAMERA, "--no-hailo"]
+    snapshots = options.get("snapshots", False)
+    app = App(DATA, options.get("away_delay", 30), camera, options.get("objects", ()), snapshots)
     _LOGGER.info("ready: %d people known", len(app.people.people))
     Page.app = app
     app.entities.start()
-    threading.Thread(target=app.watch, daemon=True).start()
+
+    def watch() -> None:
+        model = DATA / "arcface_r50.hef"
+        if hailo and options.get("face_model") == "arcface_r50" and arcface.download(model):
+            app.command = [*app.command, "--arcface", str(model)]
+        app.watch()
+
+    threading.Thread(target=watch, daemon=True).start()
     threading.Thread(target=ThreadingHTTPServer(("", PORT), Page).serve_forever, daemon=True).start()
     while True:
         app.tick()

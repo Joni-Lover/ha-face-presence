@@ -7,6 +7,16 @@ configuration:
     description: >-
       Finds people even when they sit still, and objects. Turn it off if another app needs the chip.
       Without the chip people are noticed by movement.
+  face_model:
+    name: Model for faces
+    description: >-
+      sface works everywhere. arcface_r50 is more accurate, needs the Hailo chip and is downloaded from Hailo (49 MB).
+      Its authors, InsightFace, allow non-commercial research only: by choosing it you accept their terms.
   objects:
     name: Objects
     description: Each chosen object gets its own sensor. Only with the Hailo chip.
+  snapshots:
+    name: Allow snapshots
+    description: >-
+      Adds a button that sends one picture of the camera to Home Assistant, for example for a voice assistant.
+      Everybody in the room can be in it. Off: no picture leaves the app.

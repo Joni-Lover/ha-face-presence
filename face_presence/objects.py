@@ -6,9 +6,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from presence import SURE
+
 MODEL = Path(__file__).parent / "models" / "yolox.hef"
 SIZE = 640  # the network looks at a square
 MIN_SCORE = 0.5
+MAX_PEOPLE = 20
 
 PERSON = "person"
 # the classes of the COCO data set, in the order of the network
@@ -34,26 +37,37 @@ class Objects:
         """Raises HailoError when there is no chip, another app uses it, or its driver has another version."""
         self.library = library or ctypes.CDLL("libdetect.so")
         self.library.detect_error.restype = ctypes.c_char_p
-        self._check(self.library.detect_open(str(MODEL).encode()))
+        self.check(self.library.detect_open(str(MODEL).encode()))
 
-    def _check(self, status: int) -> None:
+    def check(self, status: int) -> None:
         if status:
             self.library.detect_close()  # nothing is found any more: free the chip
             raise HailoError(f"{self.library.detect_error(status).decode()} ({status})")
 
-    def find(self, image: np.ndarray) -> list[str]:
-        """The names of what is in the picture, the most certain first."""
+    def find(self, image: np.ndarray) -> tuple[list[str], list[list[float]]]:
+        """The names of what is in the picture, the most certain first, and where people may be.
+
+        For each: left, top, right, bottom as parts of the longer side of the picture, and the score.
+        """
         square = fit(image)
         scores = np.zeros(len(NAMES), np.float32)
-        self._check(
+        people = np.zeros((MAX_PEOPLE, 5), np.float32)  # top, left, bottom, right, score
+        number = ctypes.c_uint32(MAX_PEOPLE)
+        self.check(
             self.library.detect(
                 square.ctypes.data_as(ctypes.c_void_p),
                 ctypes.c_size_t(square.nbytes),
                 scores.ctypes.data_as(ctypes.c_void_p),
                 ctypes.c_uint32(len(scores)),
+                people.ctypes.data_as(ctypes.c_void_p),
+                ctypes.byref(number),
+                ctypes.c_float(MIN_SCORE),
             )
         )
-        return [NAMES[index] for index in np.argsort(-scores) if scores[index] >= MIN_SCORE]
+        found = [(NAMES[index], scores[index]) for index in np.argsort(-scores)]
+        names = [name for name, score in found if score >= (SURE if name == PERSON else MIN_SCORE)]
+        boxes = people[: number.value, [1, 0, 3, 2, 4]]
+        return names, [[round(float(value), 3) for value in box] for box in boxes]
 
 
 def fit(image: np.ndarray) -> np.ndarray:
