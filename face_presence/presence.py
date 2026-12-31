@@ -16,6 +16,7 @@ SURE = 0.7  # score of a new person: people at a desk got 0.88 and more, a thing
 STAYS = 0.6  # score that is enough for a person who is there already: that thing got up to 0.55
 SAME_PLACE = 0.3  # overlap of the same person in two pictures
 STEP = 0.5  # seconds in which somebody who walks can be followed without that overlap
+MISSED = 1.5  # seconds in which this is possible with a longer step: the network can miss who walks
 SIMILAR = 2.5  # times larger or smaller such a box may be
 WIDEST = 6  # times the width of the face: a wider box is somebody else, nearer to the camera
 GONE = 5  # seconds: somebody far away or behind another person is not found in every picture
@@ -124,11 +125,12 @@ class Everyone:
             if figure not in taken
             and (
                 overlap(figure.box, box) >= SAME_PLACE
-                or (now - figure.seen <= STEP and walked(figure.box, box))
+                or walked(figure.box, box, now - figure.seen)
                 or (figure.face and belongs(figure.face, box))
             )
         ]
-        for _, index, figure in sorted(pairs, key=lambda pair: -pair[0]):
+        # the nearest one, if boxes do not overlap
+        for _, index, figure in sorted(pairs, key=lambda pair: (-pair[0], apart(pair[2].box, people[pair[1]]))):
             if found[index] is None and figure not in found:
                 found[index] = figure
                 *figure.box, figure.score = people[index]
@@ -214,12 +216,13 @@ def apart(one: Box, other: Box) -> float:
     return math.dist((one[0] + one[2], one[1] + one[3]), (other[0] + other[2], other[1] + other[3])) / 2
 
 
-def walked(before: Box, after: Box) -> bool:
-    """The same person can have come from one box to the other in a moment."""
+def walked(before: Box, after: Box, seconds: float) -> bool:
+    """The same person can have come from one box to the other in this time."""
     similar = 1 / SIMILAR <= area(after) / max(area(before), 1e-9) <= SIMILAR
     x, y = (after[0] + after[2]) / 2, (after[1] + after[3]) / 2
-    step = (before[2] - before[0]) / 2  # a person far away moves by more than half of the box in 0.2 seconds
-    return similar and before[0] - step <= x <= before[2] + step and before[1] <= y <= before[3]
+    # a person far away moves by more than half of the box in 0.2 seconds
+    step = max(before[2] - before[0], after[2] - after[0]) * (0.5 if seconds <= STEP else 1)
+    return seconds <= MISSED and similar and before[0] - step <= x <= before[2] + step and before[1] <= y <= before[3]
 
 
 def single(people: list[Box]) -> list[Box]:

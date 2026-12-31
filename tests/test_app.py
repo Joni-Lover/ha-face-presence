@@ -295,6 +295,33 @@ class EveryoneTest(unittest.TestCase):
         # much larger: somebody else has come to the desk
         self.assertEqual(self.see((DESK,))[1], ["Bob", SOMEONE])
 
+    def test_who_walks_and_is_missed_for_a_second_keeps_the_name(self) -> None:
+        # boxes and pauses of real people
+        for before, pause, after in (
+            ([0.27, 0.20, 0.46, 0.55], 0.7, [0.01, 0.14, 0.25, 0.55]),
+            ([0.23, 0.46, 0.32, 0.60], 1.0, [0.33, 0.47, 0.43, 0.64]),
+            ([0.21, 0.47, 0.31, 0.64], 1.4, [0.08, 0.48, 0.18, 0.60]),
+            ([0.30, 0.48, 0.36, 0.60], 0.2, [0.21, 0.48, 0.32, 0.61]),  # the first box is cut
+        ):
+            with self.subTest(pause=pause):
+                self.setUp()
+                self.see((before, "Ann"))
+                self.now += pause - 0.2
+                self.assertEqual(self.see((after,), times=30), ("Ann", ["Ann"]))
+
+    def test_the_name_does_not_jump_to_somebody_farther_away_or_later(self) -> None:
+        for pause, left in ((1.0, 0.45), (2.0, 0.33)):
+            with self.subTest(pause=pause):
+                self.setUp()
+                self.see(([0.23, 0.46, 0.32, 0.60], "Ann"))
+                self.now += pause - 0.2
+                self.assertEqual(self.see(([left, 0.46, left + 0.1, 0.60],), times=30), (NOBODY, [SOMEONE]))
+
+    def test_the_nearest_of_two_who_are_missed_is_found_again(self) -> None:
+        self.see(([0.20, 0.46, 0.30, 0.60], "Ann"), ([0.47, 0.46, 0.57, 0.60], "Bob"))
+        self.now += 0.8
+        self.assertEqual(self.see(([0.345, 0.46, 0.445, 0.60],), times=30)[1], ["Bob"])
+
     def test_who_is_lost_and_found_again_is_one_person(self) -> None:
         self.see((DESK, "Ann"), (SOFA,))
         for _ in range(5):
