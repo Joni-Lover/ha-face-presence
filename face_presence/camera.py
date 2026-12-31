@@ -16,8 +16,9 @@ import cv2
 import numpy as np
 
 from arcface import ArcFace
-from objects import PERSON, HailoError, Objects
+from objects import HailoError, Objects
 from people import Known
+from presence import STAYS
 from vision import Faces, flaw
 
 _LOGGER = logging.getLogger("face_presence.camera")
@@ -69,7 +70,8 @@ class Watcher:
                 seen["objects"], seen["people"] = self.objects.find(image)
             except HailoError as error:
                 self.leave_hailo(error)
-        if PERSON in seen["objects"] if "objects" in seen else moving:
+        # a person who is followed can turn to the camera at any time
+        if any(box[4] >= STAYS for box in seen["people"]) if "people" in seen else moving:
             self.search_until = now + SEARCH_FOR
         if self.next_search <= now < self.search_until:
             self.next_search = now + SEARCH_EVERY

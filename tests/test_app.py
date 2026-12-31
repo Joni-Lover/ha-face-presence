@@ -412,6 +412,17 @@ class HailoTest(Folder):
             self.assertIn("face", self.watcher.look(self.room, now))
         self.assertEqual(self.watcher.look(self.room, 60)["objects"], ["person", "cat"])
 
+    def test_a_person_the_chip_is_less_certain_of_is_searched_for_a_face(self) -> None:
+        self.watcher.look(self.room, 0)
+        self.chip.scores["person"] = 0.65
+        self.watcher.look(self.room, 20)  # turned away for longer than the search goes on
+        self.faces.found = [face()]
+        self.assertEqual(self.watcher.look(self.room, 40).get("face"), "good")
+
+    def test_a_thing_like_a_person_is_not_searched_for_a_face(self) -> None:
+        self.chip.scores["person"] = 0.55
+        self.assertNotIn("face", self.watcher.look(self.room, 0))
+
     def test_movement_without_a_person_is_not_searched(self) -> None:
         self.chip.scores["person"] = 0.1
         self.assertEqual(self.watcher.look(self.room, 0), {"moving": True, "objects": ["cat"], "people": []})
