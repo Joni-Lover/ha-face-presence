@@ -132,14 +132,20 @@ class Everyone:
             if found[index] is None and figure not in found:
                 found[index] = figure
                 *figure.box, figure.score = people[index]
-                figure.seen, figure.face = now, None
+                figure.face = None
+                if figure.score >= STAYS:  # else it can be a thing where somebody has been
+                    figure.seen = now
                 figure.pictures += 1
         for index, (*box, score) in enumerate(people):
             if found[index] is None and score >= SURE:
                 found[index] = Figure(box, now, score)
                 self.figures.append(found[index])
                 # most likely somebody without a name who has just been lost, not one person more
-                lost = [figure for figure in self.figures if figure.seen < now and figure.name in (None, STRANGER)]
+                lost = [
+                    figure
+                    for figure in self.figures
+                    if figure.seen < now and figure.name in (None, STRANGER) and figure not in (*found, *taken)
+                ]
                 if lost:
                     figure = min(lost, key=lambda figure: apart(figure.box, box))
                     self.figures.remove(figure)

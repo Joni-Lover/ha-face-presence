@@ -158,7 +158,7 @@ class App:
                 "mqtt": self.entities.connected,
                 "someone": self.presence.someone,
                 "person": self.everyone.person(),
-                "here": self.here(),
+                "here": self.here() or ([SOMEONE] if self.presence.someone else []),
                 "face": self.face,
                 "similarity": self.similarity,
                 "objects": self.visible,

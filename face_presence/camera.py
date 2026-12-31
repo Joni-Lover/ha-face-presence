@@ -92,9 +92,10 @@ class Watcher:
         """
         ready = self.known.update()  # before that, somebody known would be a stranger
         compared = []
-        for face in faces[:MAX_FACES]:
+        for index, face in enumerate(faces):
             enough = self.known.describer.same_flawed_person if flaw(face) else 0
-            name, similarity = self.known.who(image, face) if ready and enough is not None else (None, None)
+            comparable = ready and enough is not None and index < MAX_FACES
+            name, similarity = self.known.who(image, face) if comparable else (None, None)
             if enough and name and similarity < enough:
                 name, similarity = None, None
             x, y, width, height = (float(value) for value in face[:4] / max(image.shape))

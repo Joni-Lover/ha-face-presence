@@ -207,6 +207,21 @@ class EveryoneTest(unittest.TestCase):
             box = [DESK[0] - 0.02 * step, DESK[1], DESK[2] - 0.02 * step, DESK[3]]
             self.assertEqual(self.see((box,), (SOFA,), times=1)[0], "Ann")
 
+    def test_a_thing_does_not_keep_the_name_of_who_has_left(self) -> None:
+        def see(score: float, *others: list[float], seconds: int) -> list[str]:
+            for _ in range(5 * seconds):
+                self.now += 0.2
+                self.everyone.observe(self.now, [[*DESK, score], *([*box, 0.9] for box in (SOFA, *others))], [])
+            return self.everyone.here()
+
+        self.see((DESK, "Ann"), (SOFA, "Bob"))
+        self.assertEqual(see(0.55, seconds=4), ["Ann", "Bob"])  # seen badly for a moment
+        self.assertEqual(see(0.65, seconds=60), ["Ann", "Bob"])
+        self.assertEqual(see(0.55, seconds=6), ["Bob"])
+        # who is seen badly is still one person when another one comes
+        self.see((DESK,), (SOFA, "Bob"))
+        self.assertEqual(see(0.55, DOOR, seconds=1), ["Bob", SOMEONE, SOMEONE])
+
     def test_somebody_who_is_hidden_for_a_moment_keeps_the_name(self) -> None:
         self.see((DESK,), (SOFA, "Bob"))
         self.assertEqual(self.see((DESK,), times=20)[1], ["Bob", SOMEONE])
@@ -215,7 +230,7 @@ class EveryoneTest(unittest.TestCase):
     def test_an_uncertain_box_continues_a_person_but_does_not_start_one(self) -> None:
         self.assertEqual(self.see((SOFA,), score=0.6)[1], [])
         self.see((SOFA,), score=0.75)
-        self.assertEqual(self.see((SOFA,), score=0.55, times=100)[1], [SOMEONE])
+        self.assertEqual(self.see((SOFA,), score=0.65, times=100)[1], [SOMEONE])
 
     def faces(self, *faces: tuple[str | None, list[float]], bodies: tuple = (), times: int = 5) -> list[str]:
         """Faces are searched for in some of the pictures only."""
@@ -415,6 +430,11 @@ class HailoTest(Folder):
         seen = self.watcher.look(self.room, 0)
         self.assertEqual((len(seen["people"]), seen["face"]), (3, "good"))
         self.assertEqual([name for name, _, _ in seen["faces"]], [STRANGER, None, None])
+
+    def test_the_boxes_of_all_faces_are_kept(self) -> None:
+        self.faces.found = [face() for _ in range(camera.MAX_FACES + 2)]
+        names = [name for name, _, box in self.watcher.look(self.room, 0)["faces"] if box == FACE]
+        self.assertEqual(names, [STRANGER] * camera.MAX_FACES + [None, None])
 
     def test_a_thing_that_looks_a_little_like_a_person(self) -> None:
         self.chip.scores = {"person": 0.65, "chair": 0.6}
@@ -750,6 +770,20 @@ class SeveralPeopleTest(AppCase):
             self.assertEqual(see(0.65), ("ON", "Ann"))
             # a thing in an empty room got up to 0.55
             self.assertEqual(see(0.55), ("OFF", NOBODY))
+
+    def test_the_page_says_someone_until_the_delay_is_over(self) -> None:
+        def see(*people: list[float], seconds: int) -> tuple[bool, list[str]]:
+            for _ in range(5 * seconds):
+                clock.return_value += 0.2
+                self.app.observe({"moving": False, "objects": ["person"] * len(people), "people": list(people)})
+            state = self.app.state()
+            return state["someone"], state["here"]
+
+        with mock.patch("server.time.monotonic", return_value=100.0) as clock:
+            self.assertEqual(see([*DESK, 0.9], seconds=2), (True, [SOMEONE]))
+            self.assertEqual(see(seconds=10), (True, [SOMEONE]))
+            self.assertEqual(self.app.entities.states[entities.PEOPLE], NOBODY)
+            self.assertEqual(see(seconds=30), (False, []))
 
     def test_without_hailo(self) -> None:
         for _ in range(3):
